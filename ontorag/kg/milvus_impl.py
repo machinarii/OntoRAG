@@ -1,3 +1,4 @@
+from ontorag.exceptions import StorageCapabilityError
 import asyncio
 import json
 import os
@@ -3096,3 +3097,41 @@ class MilvusVectorDBStorage(BaseVectorStorage):
                 f"[{self.workspace}] Error dropping Milvus collection {self.namespace}: {e}"
             )
             return {"status": "error", "message": str(e)}
+
+    async def is_empty(self) -> bool:
+        """Whether this container holds no vectors. See ``BaseVectorStorage``.
+
+        **No ``except`` here, on purpose.** Every other read on this class
+        catches its transport errors and answers with a miss, which is why the
+        startup gate could not use them: an outage and an empty container
+        arrive as the same value. This method is the one that must tell them
+        apart, so a failed read propagates and the gate treats it as "no
+        evidence" rather than as emptiness.
+
+        A pending upsert counts as non-empty; ``_pending_vector_deletes`` is
+        not subtracted, because ``True`` is the only answer here that can
+        refuse a deployment.
+        """
+        async with self._flush_lock:
+            if self._pending_vector_docs:
+                return False
+            if self._client is None:
+                raise StorageCapabilityError(
+                    f"[{self.workspace}] Milvus client is not connected, so "
+                    f"{self.final_namespace} cannot be read for emptiness"
+                )
+
+        await asyncio.to_thread(self._ensure_collection_loaded)
+        # `id != ""` rather than an empty filter: every row carries a non-empty
+        # varchar primary key, so this matches all of them on every pymilvus
+        # version, while an empty `filter` needs a `limit` the older clients
+        # reject.
+        rows = await asyncio.to_thread(
+            self._client.query,
+            collection_name=self.final_namespace,
+            filter='id != ""',
+            output_fields=["id"],
+            limit=1,
+            consistency_level="Strong",
+        )
+        return not rows

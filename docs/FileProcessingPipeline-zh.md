@@ -235,11 +235,13 @@ notes.[-R(chunk_ts=800,chunk_ol=80)].md                            # 文件名 h
 ONTORAG_PARSER=pdf:legacy-R(chunk_ts=800,chunk_ol=80);*:legacy-R  # 规则
 ```
 
+新配置和新文档入库要求块大小至少为 64 tokens。已保存的较小快照和文件名 hint 仍可用于处理、重试和文档身份识别。详见[运行时迁移说明](RuntimeMigration158.md)。
+
 当前支持的参数（全称 / 短别名）：
 
 | 参数 | 别名 | 适用策略 | 类型 | 含义 |
 | --- | --- | --- | --- | --- |
-| `chunk_token_size` | `chunk_ts` | F / R / V / P / C | int（≥ 1） | 各策略的块大小 |
+| `chunk_token_size` | `chunk_ts` | F / R / V / P / C | int（≥ 64） | 各策略的块大小 |
 | `chunk_overlap_token_size` | `chunk_ol` | F / R / P / C | int（≥ 0） | 块间重叠（V 无重叠） |
 | `drop_references` | `drop_rf` | P | bool | 分块前丢弃匹配的参考文献块，如 `paper.[-P(drop_rf=true)].pdf`；布尔参数可省略取值，`paper.[-P(drop_rf)].pdf` 等价于 `drop_rf=true` |
 

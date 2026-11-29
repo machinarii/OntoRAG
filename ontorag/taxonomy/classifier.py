@@ -22,6 +22,7 @@ must continue even when classification fails.
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import json
 import logging
@@ -41,7 +42,9 @@ from ontorag.taxonomy.constants import (
     DEFAULT_SECONDARY_SCORE_RATIO,
     UNCATEGORIZED_IRI,
 )
+from ontorag.taxonomy.feedback import TaxonomyFeedbackStore
 from ontorag.taxonomy.neighbors import merge_candidates
+from ontorag.taxonomy.supervised import NaiveBayesClassPrior
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +205,9 @@ class ClassificationResult:
     suggested_names: list[str] = field(default_factory=list)
     candidates: list[dict[str, Any]] = field(default_factory=list)
     llm_called: bool = False
+    source: str = "inferred"
+    feedback_revision: int | None = None
+    snapshot_id: str | None = None
 
 
 class DocumentClassifier:
@@ -221,6 +227,7 @@ class DocumentClassifier:
         prior: ClassPrior | None = None,
         prior_skip_threshold: float = DEFAULT_PRIOR_SKIP_THRESHOLD,
         name_match_cutoff: float = DEFAULT_NAME_MATCH_CUTOFF,
+        feedback_store: TaxonomyFeedbackStore | None = None,
     ) -> None:
         self._vector = vector_storage
         self._llm = llm_func
@@ -233,6 +240,9 @@ class DocumentClassifier:
         self._prior = prior
         self._prior_skip_threshold = prior_skip_threshold
         self._name_match_cutoff = name_match_cutoff
+        if feedback_store is not None and prior is not None:
+            raise ValueError("Use feedback snapshots or an explicit prior, not both")
+        self._feedback_store = feedback_store
 
     def _threshold(self, assignments: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return _apply_threshold_rule(
@@ -259,16 +269,16 @@ class DocumentClassifier:
         return candidates
 
     def _apply_prior(
-        self, doc_text: str, candidates: list[dict[str, Any]]
+        self, doc_text: str, candidates: list[dict[str, Any]], prior: ClassPrior | None
     ) -> tuple[list[dict[str, Any]], dict[str, float]]:
         """Re-rank candidates by the prior's probabilities; add its confident
         classes that retrieval missed. Returns (candidates, probabilities)."""
-        if self._prior is None:
+        if prior is None:
             return candidates, {}
         try:
             probs = {
                 str(k): float(v)
-                for k, v in (self._prior.predict_proba(doc_text) or {}).items()
+                for k, v in (prior.predict_proba(doc_text) or {}).items()
             }
         except Exception as exc:  # noqa: BLE001
             logger.warning("YAGO classifier prior failed: %s", exc)
@@ -282,15 +292,74 @@ class DocumentClassifier:
             elif p >= self._min_score and iri != UNCATEGORIZED_IRI:
                 by_iri[iri] = {
                     "iri": iri,
-                    "label": getattr(self._prior, "labels", {}).get(iri, ""),
+                    "label": getattr(prior, "labels", {}).get(iri, ""),
                     "score": p,
                 }
         ranked = sorted(by_iri.values(), key=lambda c: (-c["score"], c["iri"]))
         return ranked, probs
 
-    async def classify_detailed(self, doc_text: str) -> ClassificationResult:
+    async def classify_detailed(
+        self, doc_text: str, *, document_id: str | None = None
+    ) -> ClassificationResult:
+        """Classify, honoring explicit corrections when feedback is enabled.
+
+        Feedback requires a stable document ID and a published snapshot. Disk
+        operations run off the event loop. Persistence failures propagate rather
+        than silently losing feedback; ordinary LLM failure behavior is unchanged.
+        """
+        if self._feedback_store is None:
+            return await self._classify_inferred(doc_text, self._prior)
+        if not document_id:
+            raise ValueError("document_id is required with feedback_store")
+        context = await asyncio.to_thread(
+            self._feedback_store.classification_context, document_id
+        )
+        confirmed = context["confirmed"]
+        if confirmed is not None:
+            return ClassificationResult(
+                assignments=confirmed["assignments"],
+                source="confirmed",
+                feedback_revision=confirmed["revision"],
+                snapshot_id=context["snapshot_id"],
+            )
+        snapshot = context["snapshot"]
+        if snapshot is None:
+            raise ValueError("Publish a taxonomy feedback snapshot before classifying")
+        result = await self._classify_inferred(
+            doc_text,
+            NaiveBayesClassPrior.from_dict(snapshot["prior"]),
+            vocabulary=snapshot["vocabulary"],
+        )
+        result.snapshot_id = context["snapshot_id"]
+        confirmed = await asyncio.to_thread(
+            self._feedback_store.record_inference,
+            document_id,
+            result.assignments,
+            result.unmatched_names,
+            snapshot_id=result.snapshot_id,
+        )
+        # A review committed while the model was running still wins.
+        if confirmed is not None:
+            result.assignments = confirmed["assignments"]
+            result.source = "confirmed"
+            result.feedback_revision = confirmed["revision"]
+        return result
+
+    async def _classify_inferred(
+        self,
+        doc_text: str,
+        prior: ClassPrior | None,
+        *,
+        vocabulary: dict[str, str] | None = None,
+    ) -> ClassificationResult:
         candidates = await self._gather_candidates(doc_text)
-        candidates, probs = self._apply_prior(doc_text, candidates)
+        if vocabulary is not None:
+            candidates = [
+                {**c, "label": vocabulary[c["iri"]]}
+                for c in candidates
+                if c["iri"] in vocabulary
+            ]
+        candidates, probs = self._apply_prior(doc_text, candidates, prior)
 
         if probs:
             top_iri, top_p = max(probs.items(), key=lambda kv: kv[1])
@@ -364,11 +433,15 @@ class DocumentClassifier:
             llm_called=True,
         )
 
-    async def classify(self, doc_text: str) -> list[dict[str, Any]]:
+    async def classify(
+        self, doc_text: str, *, document_id: str | None = None
+    ) -> list[dict[str, Any]]:
         """Return the final assignment list `[{iri, score}, ...]`.
 
         Always returns at least one entry. If the LLM call or parse fails,
         or if no candidate clears `min_score`, returns the Uncategorized
         sentinel with score 0.0.
         """
-        return (await self.classify_detailed(doc_text)).assignments
+        return (
+            await self.classify_detailed(doc_text, document_id=document_id)
+        ).assignments

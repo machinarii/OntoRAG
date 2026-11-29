@@ -23,7 +23,6 @@ from typing import (
     Awaitable,
     Callable,
     Coroutine,
-    Iterator,
     NoReturn,
     TypeVar,
     cast,
@@ -54,7 +53,7 @@ from ontorag.constants import (
     DEFAULT_MAX_RELATION_TOKENS,
     DEFAULT_MAX_TOTAL_TOKENS,
     ROLLBACK_REPORT_SAMPLE_CAP,
-    DEFAULT_SUMMARY_PRIORITY,
+    DEFAULT_QUERY_PRIORITY,
     DEFAULT_COSINE_THRESHOLD,
     DEFAULT_RELATED_CHUNK_NUMBER,
     DEFAULT_KG_CHUNK_PICK_METHOD,
@@ -95,7 +94,7 @@ from ontorag.constants import (
     KG_PURGE_SCHEMA_VERSION,
     KG_WRITE_STATE_PRE_GRAPH,
 )
-from ontorag.utils import get_env_value
+from ontorag.utils import get_env_value, reject_reasoning_only_answer
 from ontorag.parser.routing import _chunk_env_int
 
 from ontorag.kg import (
@@ -137,6 +136,7 @@ from ontorag.base import (
 from ontorag.namespace import NameSpace
 from ontorag.query_validation import validate_query_not_empty, validate_rag_query
 from ontorag.chunker import chunking_by_token_size
+from ontorag.operation_trace import trace_operation_method
 from ontorag.operate import (
     KGRebuildReport,
     _truncate_vdb_content,
@@ -1005,6 +1005,24 @@ class OntoRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         default_factory=lambda: get_env_value("ENABLE_VISUAL_SEARCH", False, bool)
     )
 
+    config_storage: str = field(
+        default_factory=lambda: os.getenv("ONTORAG_CONFIG_STORAGE", "")
+    )
+    """Durable configuration backend; defaults to KV storage, except Redis -> JSON."""
+
+    keyword_extraction_json_mode: str = field(
+        default_factory=lambda: os.getenv("KEYWORD_EXTRACTION_JSON_MODE") or "auto"
+    )
+    """Keyword JSON constraint: auto retries once on an unsupported format;
+    json_object requires it; none uses prompt-only JSON. Other errors propagate.
+    """
+
+    kg_extraction_validator: Callable[..., Any] | None = None
+    """Optional sync/async record filter applied before multimodal injection and replay."""
+
+    operation_trace: Any = field(default=None, repr=False)
+    """Optional bounded OperationTraceRecorder; telemetry never controls scheduling."""
+
     def _mark_addon_params_dirty(self) -> None:
         self._addon_params_dirty = True
 
@@ -1059,8 +1077,25 @@ class OntoRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         return self._addon_params
 
     def _set_runtime_addon_params(self, addon_params: Mapping[str, Any] | None) -> None:
-        self._replace_addon_params(addon_params, mark_dirty=True)
-        self._apply_chunk_size_overlay()
+        # All-or-nothing: a replacement the overlay rejects (a chunk size
+        # below MIN_CHUNK_TOKEN_SIZE) must leave the previous configuration
+        # in force, not a half-applied one.
+        previous = (
+            self._addon_params,
+            self.chunk_token_size,
+            self.chunk_overlap_token_size,
+        )
+        try:
+            self._replace_addon_params(addon_params, mark_dirty=True)
+            self._apply_chunk_size_overlay()
+        except BaseException:
+            (
+                self._addon_params,
+                self.chunk_token_size,
+                self.chunk_overlap_token_size,
+            ) = previous
+            self._mark_addon_params_dirty()
+            raise
 
     def _apply_chunk_size_overlay(self) -> None:
         """Reconcile chunk-size config across all four configuration tiers.
@@ -1172,6 +1207,10 @@ class OntoRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 chunker_cfg[strategy_key] = sub
             sub.setdefault("chunk_token_size", size_val)
 
+        from ontorag.parser.routing import validate_chunk_token_sizes
+
+        validate_chunk_token_sizes(chunker_cfg)
+
         # Back-fill legacy instance fields → always int afterwards.
         # Overlap mirrors the F-strategy resolved value, matching the
         # F-flavoured legacy ``self.chunk_overlap_token_size`` semantics
@@ -1268,6 +1307,12 @@ class OntoRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             initialize_share_data,
         )
 
+        from ontorag.operate import normalize_keyword_extraction_json_mode
+
+        self.keyword_extraction_json_mode = normalize_keyword_extraction_json_mode(
+            self.keyword_extraction_json_mode
+        )
+
         # Fail fast if deprecated ENTITY_TYPES env var is set
         if os.getenv("ENTITY_TYPES") is not None:
             raise SystemExit(
@@ -1326,6 +1371,13 @@ class OntoRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             delattr(self, "log_file_path")
 
         initialize_share_data()
+        from ontorag.configuration import select_backend
+
+        self.config_storage = select_backend(self.config_storage, self.kv_storage)
+        self._configuration_manager = None
+        self._startup_refusal = None
+        self._startup_started = []
+        self._startup_lock = asyncio.Lock()
 
         if not os.path.exists(self.working_dir):
             logger.info(f"Creating working directory {self.working_dir}")
@@ -1600,6 +1652,63 @@ class OntoRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         self._storages_status = StoragesStatus.CREATED
 
     async def initialize_storages(self):
+        async with self._startup_lock:
+            await self._initialize_storages_with_configuration()
+
+    async def _initialize_storages_with_configuration(self):
+        """Bind configuration and check baselines before opening vector stores."""
+        from ontorag.configuration import ConfigurationManager
+
+        if self._startup_refusal is not None:
+            raise self._startup_refusal
+        if self._storages_status != StoragesStatus.CREATED:
+            return
+        manager = ConfigurationManager(
+            self.working_dir, self.workspace, self.config_storage
+        )
+        self._configuration_manager = manager
+        self.configuration_storage = manager.store
+        try:
+            await manager.open()
+            missing = await manager.precheck(
+                self.embedding_func, self.enable_contextual_embeddings
+            )
+            await self._initialize_business_storages()
+            await manager.establish(self, missing)
+        except BaseException as exc:
+            self._startup_refusal = (
+                exc
+                if isinstance(exc, Exception)
+                else RuntimeError(
+                    "Storage startup was interrupted; create a new OntoRAG instance"
+                )
+            )
+
+            async def cleanup():
+                if self._storages_status == StoragesStatus.INITIALIZED:
+                    await self._finalize_storages_resources()
+                else:
+                    for storage in reversed(self._startup_started):
+                        try:
+                            await storage.finalize()
+                        except Exception as cleanup_error:
+                            logger.warning(
+                                f"Startup cleanup failed: {type(cleanup_error).__name__}"
+                            )
+                    await manager.close()
+
+            task = asyncio.create_task(cleanup())
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+            except Exception as cleanup_error:
+                logger.warning(
+                    f"Startup cleanup failed: {type(cleanup_error).__name__}"
+                )
+            raise
+
+    async def _initialize_business_storages(self):
         """Storage initialization must be called one by one to prevent deadlock"""
         if self._storages_status == StoragesStatus.CREATED:
             # Record the loop the storages (and their shared_storage locks) bind
@@ -1638,7 +1747,7 @@ class OntoRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 self.doc_status,
             ):
                 if storage:
-                    # logger.debug(f"Initializing storage: {storage}")
+                    self._startup_started.append(storage)
                     await storage.initialize()
 
             # After initialize(), so a backend that derives capabilities during
@@ -1739,7 +1848,26 @@ class OntoRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         self._parser_shutdown_event = threading.Event()
 
     async def finalize_storages(self):
+        # Startup and teardown cannot overlap; release tasks survive caller cancellation.
+        async with self._startup_lock:
+            task = asyncio.create_task(self._finalize_storages_resources())
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+
+    async def _finalize_storages_resources(self):
+        try:
+            await self._finalize_business_storages()
+        finally:
+            manager = getattr(self, "_configuration_manager", None)
+            if manager is not None:
+                await manager.close()
+
+    async def _finalize_business_storages(self):
         """Asynchronously finalize the storages with improved error handling"""
+        interruption = None
         self._shutdown_parser_executor()
         if self._storages_status == StoragesStatus.INITIALIZED:
             storages = [
@@ -1767,7 +1895,9 @@ class OntoRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         await storage.finalize()
                         successful_finalizations.append(storage_name)
                         logger.debug(f"Successfully finalized {storage_name}")
-                    except Exception as e:
+                    except BaseException as e:
+                        if not isinstance(e, Exception):
+                            interruption = e
                         error_msg = f"Failed to finalize {storage_name}: {e}"
                         logger.error(error_msg)
                         failed_finalizations.append(storage_name)
@@ -1786,6 +1916,8 @@ class OntoRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 logger.debug("All storages finalized successfully")
 
             self._storages_status = StoragesStatus.FINALIZED
+        if interruption is not None:
+            raise interruption
 
     async def get_graph_labels(self):
         text = await self.chunk_entity_relation_graph.get_all_labels()
@@ -3987,7 +4119,7 @@ class OntoRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         query: str,
         param: QueryParam = QueryParam(),
         system_prompt: str | None = None,
-    ) -> str | Iterator[str]:
+    ) -> str | AsyncIterator[str]:
         """
         Perform a sync query.
 
@@ -3997,7 +4129,13 @@ class OntoRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             prompt (Optional[str]): Custom prompts for fine-tuned control over the system's behavior. Defaults to None, which uses PROMPTS["rag_response"].
 
         Returns:
-            str: The result of the query execution.
+            str | AsyncIterator[str]: Same value as aquery. A streaming request
+            may still return a string on a cache hit or an empty retrieval.
+            Streaming iterators must be consumed with async for; synchronous
+            callers that need text should pass stream=False.
+
+        Raises:
+            Exception: Retrieval or generation errors propagate to the caller.
         """
         return _run_sync(  # type: ignore
             lambda: self.aquery(query, param, system_prompt),
@@ -4026,7 +4164,12 @@ class OntoRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         Returns:
             str | AsyncIterator[str]: The LLM response content.
                 - Non-streaming: Returns str
-                - Streaming: Returns AsyncIterator[str]
+                - Streaming: Returns AsyncIterator[str], or str for a cached
+                  answer, empty retrieval, or a provider that does not stream.
+
+        Raises:
+            Exception: Retrieval or generation failures are never returned as
+            None or an empty answer. A streaming failure raises on iteration.
         """
         # Call the new aquery_llm function to get complete results
         result = await self.aquery_llm(query, param, system_prompt)
@@ -4165,10 +4308,12 @@ class OntoRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             ```
 
             **Common Failure Cases:**
-            - Empty query string
             - Both high-level and low-level keywords are empty
             - Query returns empty dataset
-            - Missing tokenizer or system configuration errors
+
+        Raises:
+            Exception: Retrieval, tokenizer and configuration errors propagate;
+            only an empty retrieval uses the no_results failure envelope.
 
         Note:
             The function adapts to the new data format from convert_to_user_format where
@@ -4232,7 +4377,7 @@ class OntoRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         else:
             raise ValueError(f"Unknown mode {data_param.mode}")
 
-        if query_result is None:
+        if query_result is None or not query_result.raw_data:
             no_result_message = "Query returned no results"
             if data_param.mode == "naive":
                 no_result_message = "No relevant document chunks found."
@@ -4285,6 +4430,13 @@ class OntoRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         Returns:
             dict[str, Any]: Complete response with structured data and LLM response.
+            An empty retrieval returns status="failure", failure_reason="no_results"
+            in metadata, and the canned PROMPTS["fail_response"] as content.
+
+        Raises:
+            Exception: The original retrieval or answering LLM error. These
+            failures are never returned as a result. A streamed answer may
+            raise later while its iterator is being consumed.
         """
         # `bypass` skips retrieval, so the RAG minimum does not apply to it —
         # but no mode may forward an empty prompt to the LLM.
@@ -4296,165 +4448,145 @@ class OntoRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         global_config = self._build_global_config()
 
-        try:
-            from ontorag.retrieval.runtime import prepare_query
+        from ontorag.retrieval.runtime import prepare_query
 
-            param = await prepare_query(query, param, global_config)
-            query_result = None
+        param = await prepare_query(query, param, global_config)
+        query_result = None
 
-            if param.mode in ["local", "global", "hybrid", "mix"]:
-                query_result = await kg_query(
-                    query,
-                    self.chunk_entity_relation_graph,
-                    self.entities_vdb,
-                    self.relationships_vdb,
-                    self.text_chunks,
-                    param,
-                    global_config,
-                    hashing_kv=self.llm_response_cache,
-                    system_prompt=system_prompt,
-                    chunks_vdb=self.chunks_vdb,
-                    progress_callback=progress_callback,
-                )
-            elif param.mode == "naive":
-                query_result = await naive_query(
-                    query,
-                    self.chunks_vdb,
-                    param,
-                    global_config,
-                    hashing_kv=self.llm_response_cache,
-                    system_prompt=system_prompt,
-                    text_chunks_db=self.text_chunks,
-                    progress_callback=progress_callback,
-                )
-            elif param.mode == "bypass":
-                # Bypass mode: directly use LLM without knowledge retrieval
-                # Apply higher priority to entity/relation summary tasks
-                use_llm_func = partial(
-                    global_config["role_llm_funcs"]["query"],
-                    _priority=DEFAULT_SUMMARY_PRIORITY,
-                )
+        if param.mode in ["local", "global", "hybrid", "mix"]:
+            query_result = await kg_query(
+                query,
+                self.chunk_entity_relation_graph,
+                self.entities_vdb,
+                self.relationships_vdb,
+                self.text_chunks,
+                param,
+                global_config,
+                hashing_kv=self.llm_response_cache,
+                system_prompt=system_prompt,
+                chunks_vdb=self.chunks_vdb,
+                progress_callback=progress_callback,
+            )
+        elif param.mode == "naive":
+            query_result = await naive_query(
+                query,
+                self.chunks_vdb,
+                param,
+                global_config,
+                hashing_kv=self.llm_response_cache,
+                system_prompt=system_prompt,
+                text_chunks_db=self.text_chunks,
+                progress_callback=progress_callback,
+            )
+        elif param.mode == "bypass":
+            # Bypass mode: directly use LLM without knowledge retrieval
+            # Use the query role queue with interactive query priority.
+            use_llm_func = partial(
+                global_config["role_llm_funcs"]["query"],
+                _priority=DEFAULT_QUERY_PRIORITY,
+            )
 
-                param.stream = True if param.stream is None else param.stream
-                response = await use_llm_func(
-                    query,
-                    system_prompt=system_prompt,
-                    history_messages=param.conversation_history,
-                    enable_cot=True,
-                    stream=param.stream,
-                )
-                # isinstance, not exact type: a truncated non-streaming
-                # response arrives as TruncatedResponse (a str subclass) and
-                # must not be misclassified as a streaming iterator.
-                if isinstance(response, str):
-                    return {
-                        "status": "success",
-                        "message": "Bypass mode LLM non streaming response",
-                        "data": {},
-                        "metadata": {},
-                        "llm_response": {
-                            "content": response,
-                            "response_iterator": None,
-                            "is_streaming": False,
-                            "llm_generated": True,
-                        },
-                    }
-                else:
-                    return {
-                        "status": "success",
-                        "message": "Bypass mode LLM streaming response",
-                        "data": {},
-                        "metadata": {},
-                        "llm_response": {
-                            "content": None,
-                            "response_iterator": response,
-                            "is_streaming": True,
-                            "llm_generated": True,
-                        },
-                    }
-            else:
-                raise ValueError(f"Unknown mode {param.mode}")
-
-            await self._query_done()
-
-            # Check if query_result is None
-            if query_result is None:
+            param.stream = True if param.stream is None else param.stream
+            response = await use_llm_func(
+                query,
+                system_prompt=system_prompt,
+                history_messages=param.conversation_history,
+                enable_cot=True,
+                stream=param.stream,
+            )
+            reject_reasoning_only_answer(response)
+            # isinstance, not exact type: a truncated non-streaming
+            # response arrives as TruncatedResponse (a str subclass) and
+            # must not be misclassified as a streaming iterator.
+            if isinstance(response, str):
                 return {
-                    "status": "failure",
-                    "message": "Query returned no results",
+                    "status": "success",
+                    "message": "Bypass mode LLM non streaming response",
                     "data": {},
-                    "metadata": {
-                        "failure_reason": "no_results",
-                        "mode": param.mode,
-                    },
+                    "metadata": {},
                     "llm_response": {
-                        "content": PROMPTS["fail_response"],
+                        "content": response,
                         "response_iterator": None,
                         "is_streaming": False,
-                        # Canned text: no answering LLM was invoked.
-                        "llm_generated": False,
+                        "llm_generated": True,
                     },
                 }
+            else:
+                return {
+                    "status": "success",
+                    "message": "Bypass mode LLM streaming response",
+                    "data": {},
+                    "metadata": {},
+                    "llm_response": {
+                        "content": None,
+                        "response_iterator": response,
+                        "is_streaming": True,
+                        "llm_generated": True,
+                    },
+                }
+        else:
+            raise ValueError(f"Unknown mode {param.mode}")
 
-            verification = (
-                (query_result.raw_data or {})
-                .get("metadata", {})
-                .get("verification", {})
-            )
-            if (
-                param.retry_missing_evidence
-                and param.verify_answer
-                and verification.get("supported") is False
-                and not verification.get("conflicting")
-                and verification.get("missing_evidence")
-            ):
-                retry_param = replace(
-                    param,
-                    retry_missing_evidence=False,
-                    rewrite_followups=False,
-                    retrieval_top_k=min(
-                        1000, 2 * (param.retrieval_top_k or param.chunk_top_k or 20)
-                    ),
-                )
-                retry_param._retrieval_query = (
-                    query + " " + verification["missing_evidence"]
-                )
-                retried = await self.aquery_llm(
-                    query, retry_param, system_prompt, progress_callback
-                )
-                retried.setdefault("metadata", {})["retrieval_retries"] = 1
-                return retried
+        await self._query_done()
 
-            # Extract structured data from query result
-            raw_data = query_result.raw_data or {}
-            raw_data["llm_response"] = {
-                "content": query_result.content
-                if not query_result.is_streaming
-                else None,
-                "response_iterator": query_result.response_iterator
-                if query_result.is_streaming
-                else None,
-                "is_streaming": query_result.is_streaming,
-                "llm_generated": query_result.llm_generated,
-            }
-
-            return raw_data
-
-        except Exception as e:
-            logger.error(f"Query failed: {e}")
-            # Return error response
+        # Check if query_result is None
+        if query_result is None or not query_result.raw_data:
             return {
                 "status": "failure",
-                "message": f"Query failed: {str(e)}",
+                "message": "Query returned no results",
                 "data": {},
-                "metadata": {"failure_reason": "retrieval_error"},
+                "metadata": {
+                    "failure_reason": "no_results",
+                    "mode": param.mode,
+                },
                 "llm_response": {
-                    "content": None,
+                    "content": PROMPTS["fail_response"],
                     "response_iterator": None,
                     "is_streaming": False,
+                    # Canned text: no answering LLM was invoked.
                     "llm_generated": False,
                 },
             }
+
+        verification = (
+            (query_result.raw_data or {}).get("metadata", {}).get("verification", {})
+        )
+        if (
+            param.retry_missing_evidence
+            and param.verify_answer
+            and verification.get("supported") is False
+            and not verification.get("conflicting")
+            and verification.get("missing_evidence")
+        ):
+            retry_param = replace(
+                param,
+                retry_missing_evidence=False,
+                rewrite_followups=False,
+                retrieval_top_k=min(
+                    1000, 2 * (param.retrieval_top_k or param.chunk_top_k or 20)
+                ),
+            )
+            retry_param._retrieval_query = (
+                query + " " + verification["missing_evidence"]
+            )
+            retried = await self.aquery_llm(
+                query, retry_param, system_prompt, progress_callback
+            )
+            retried.setdefault("metadata", {})["retrieval_retries"] = 1
+            return retried
+
+        # Extract structured data from query result
+        raw_data = query_result.raw_data or {}
+        raw_data["llm_response"] = {
+            "content": query_result.content if not query_result.is_streaming else None,
+            "response_iterator": query_result.response_iterator
+            if query_result.is_streaming
+            else None,
+            "is_streaming": query_result.is_streaming,
+            "llm_generated": query_result.llm_generated,
+        }
+
+        return raw_data
 
     async def arebuild_visual_index(self):
         """Rebuild derived figure embeddings under an exclusive reservation."""
@@ -5133,6 +5265,7 @@ class OntoRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         await self.doc_status.update_doc_status_fields(doc_id, fields)
         await self._flush_storages([self.doc_status])
 
+    @trace_operation_method(stage="purge", doc_argument="doc_id")
     async def _purge_kg_contributions(
         self,
         doc_id: str,

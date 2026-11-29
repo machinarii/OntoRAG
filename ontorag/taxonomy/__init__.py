@@ -31,6 +31,7 @@ from ontorag.taxonomy.constants import (
     UNCATEGORIZED_IRI,
     YAGO_NODE_ENTITY_TYPE,
 )
+from ontorag.taxonomy.feedback import TaxonomyFeedbackStore
 from ontorag.taxonomy.graph_loader import (
     SUBCLASS_OF_EDGE_TYPE,
     load_taxonomy_to_graph,
@@ -59,6 +60,7 @@ __all__ = [
     "DocumentClassifier",
     "NaiveBayesClassPrior",
     "SUBCLASS_OF_EDGE_TYPE",
+    "TaxonomyFeedbackStore",
     "UNCATEGORIZED_IRI",
     "YAGO_NODE_ENTITY_TYPE",
     "YagoClass",

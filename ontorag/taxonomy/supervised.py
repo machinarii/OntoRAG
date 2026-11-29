@@ -4,7 +4,7 @@ paperless-ngx retrains a scikit-learn classifier on user-confirmed labels so
 its LLM suggestions get cheaper and more consistent over time (design
 borrowed, no code). This is the numpy-only equivalent: a multinomial naive
 Bayes over unigram + bigram counts, fitted on ``(text, assignments)``
-examples a human (or an accepted LLM run) confirmed, JSON-persisted with a
+examples a human explicitly confirmed, JSON-persisted with a
 training fingerprint so callers retrain only when the confirmed set changed.
 
 ``DocumentClassifier`` uses it through the ``ClassPrior`` protocol: the
@@ -101,16 +101,21 @@ class NaiveBayesClassPrior:
         return sorted(probs.items(), key=lambda kv: -kv[1])[:k]
 
     # ---- persistence ------------------------------------------------------
-    def save(self, path: Path) -> Path:
-        payload = {
+    def to_dict(self) -> dict[str, Any]:
+        """Export a self-contained prior for a versioned snapshot."""
+        return {
             "schema": 1,
             "fingerprint": self.fingerprint,
-            "labels": self.labels,
-            "example_counts": self.example_counts,
+            "alpha": self.alpha,
+            "labels": dict(self.labels),
+            "example_counts": dict(self.example_counts),
             "token_counts": {iri: dict(c) for iri, c in self._token_counts.items()},
-            "total_tokens": self._total_tokens,
+            "total_tokens": dict(self._total_tokens),
             "vocab": sorted(self._vocab),
         }
+
+    def save(self, path: Path) -> Path:
+        payload = self.to_dict()
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -118,8 +123,15 @@ class NaiveBayesClassPrior:
 
     @classmethod
     def load(cls, path: Path) -> "NaiveBayesClassPrior":
-        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> "NaiveBayesClassPrior":
+        """Restore the exact counts, vocabulary and fingerprint of a snapshot."""
+        if payload.get("schema") != 1:
+            raise ValueError("Unsupported supervised prior schema")
         prior = cls()
+        prior.alpha = float(payload.get("alpha", cls.alpha))
         prior.fingerprint = payload.get("fingerprint")
         prior.labels = dict(payload.get("labels", {}))
         prior.example_counts = {

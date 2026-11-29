@@ -503,11 +503,13 @@
       "enableRerankTooltip": "Enable reranking for retrieved text chunks. If True but no rerank model is configured, a warning will be issued. Default is True."
     }
   },
-  "apiKeyAlert": {
-    "title": "API Key is required",
-    "description": "Please enter your API key to access the service",
-    "placeholder": "Enter your API key",
-    "save": "Save"
+  "webuiAuth": {
+    "checking": "Checking WebUI access…",
+    "title": "Account configuration required",
+    "guidance": "This server uses an API key without user accounts. To use the protected WebUI, configure AUTH_ACCOUNTS and a strong, non-default TOKEN_SECRET, restart the server, and sign in. Keep your API key for programmatic access; do not remove it to enable guest access.",
+    "unavailableTitle": "WebUI access could not be determined",
+    "unavailable": "The server did not report how WebUI access is configured: it may be unreachable right now, or its backend may be older than this WebUI. Check the connection and that the frontend and backend versions match, then check again. Guest access is never enabled without this information.",
+    "retry": "Check again"
   },
   "pagination": {
     "showing": "Showing {{start}} to {{end}} of {{total}} entries",

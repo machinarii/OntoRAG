@@ -7,7 +7,17 @@ import re
 import datetime
 from datetime import timezone
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, ClassVar, Sequence, TypeVar, Union, final
+from typing import (
+    AsyncIterator,
+    Any,
+    Awaitable,
+    Callable,
+    ClassVar,
+    Sequence,
+    TypeVar,
+    Union,
+    final,
+)
 import numpy as np
 import configparser
 import ssl
@@ -3844,6 +3854,49 @@ class PGKVStorage(BaseKVStorage):
         except Exception as e:
             return {"status": "error", "message": str(e)}
 
+    async def iter_rows(self, *, page_size: int = 200) -> AsyncIterator[dict[str, Any]]:
+        """Stream every row (base contract) by keyset-paging the ids and
+        reading each page through ``get_by_ids``, so every namespace's rows
+        come out with the same per-namespace shaping a point read applies.
+        Two round trips per page, and never a whole-table read."""
+        table_name = namespace_to_table_name(self.namespace)
+        if not table_name:
+            raise ValueError(f"Unknown namespace: {self.namespace}")
+        page_size = max(1, int(page_size))
+        page_sql = (
+            f"SELECT id FROM {table_name} WHERE workspace=$1 "
+            f"AND ($2::text IS NULL OR id > $2::text) ORDER BY id LIMIT $3"
+        )
+        last_id: str | None = None
+        while True:
+            id_rows = await self.db.query(
+                page_sql, [self.workspace, last_id, page_size], multirows=True
+            )
+            if not isinstance(id_rows, list) or len(id_rows) > page_size:
+                raise StorageControlPlaneError("Malformed PostgreSQL KV scan page")
+            if not id_rows:
+                return
+            ids = [r["id"] for r in id_rows]
+            if (
+                not all(isinstance(key, str) for key in ids)
+                or len(set(ids)) != len(ids)
+                or ids[-1] == last_id
+            ):
+                raise StorageControlPlaneError(
+                    "PostgreSQL KV scan cursor did not advance"
+                )
+            values = await self.get_by_ids(ids)
+            if len(values) != len(ids):
+                raise StorageControlPlaneError("Incomplete PostgreSQL KV scan page")
+            for row_id, row in zip(ids, values):
+                if row is None:
+                    continue
+                row.setdefault("_id", row_id)
+                yield row
+            if len(id_rows) < page_size:
+                return
+            last_id = ids[-1]
+
 
 @dataclass
 class _PendingPGVectorDoc:
@@ -5387,6 +5440,45 @@ class PGVectorStorage(BaseVectorStorage):
                 f"{self.namespace}: {e}"
             )
             return {"status": "error", "message": str(e)}
+
+    async def is_empty(self) -> bool:
+        """Whether this container holds no vectors. See ``BaseVectorStorage``.
+
+        **No ``except`` here, on purpose.** Every other read on this class
+        catches its transport errors and answers with a miss, which is why the
+        startup gate could not use them: an outage and an empty container
+        arrive as the same value. This method is the one that must tell them
+        apart, so a failed read propagates and the gate treats it as "no
+        evidence" rather than as emptiness.
+
+        A pending upsert counts as non-empty; ``_pending_vector_deletes`` is
+        not subtracted, because ``True`` is the only answer here that can
+        refuse a deployment.
+
+        Scoped by ``workspace``, not just by table: PostgreSQL isolates
+        workspaces with a column, so an unfiltered read would report a sibling
+        workspace's rows as this one's. The table name already carries the
+        embedding model and dimension, which is exactly why this backend needs
+        the check -- a model change lands in a different, empty table.
+        """
+        async with self._flush_lock:
+            if self._pending_vector_docs:
+                return False
+
+        query = (
+            f"SELECT EXISTS(SELECT 1 FROM {self.table_name} WHERE workspace=$1) "
+            f"AS has_data"
+        )
+        result = await self.db.query(query, [self.workspace])
+        if not result or "has_data" not in result:
+            # `SELECT EXISTS(...)` always produces exactly one row, so no row
+            # means the read did not do what it claims. Raising keeps that out
+            # of the "empty" answer, which is the only one that can refuse.
+            raise RuntimeError(
+                f"[{self.workspace}] emptiness check on {self.table_name} "
+                f"returned no row"
+            )
+        return not result["has_data"]
 
 
 def _parse_doc_status_datetime(
@@ -9437,6 +9529,74 @@ class PGGraphStorage(BaseGraphStorage):
         except Exception as e:
             logger.error(f"[{self.workspace}] Error dropping graph: {e}")
             return {"status": "error", "message": str(e)}
+
+    async def iter_labels(self, batch_size: int):
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        offset = 0
+        while True:
+            query = """SELECT * FROM cypher('%s', $$
+                     MATCH (n:base)
+                     WHERE n.entity_id IS NOT NULL
+                     RETURN DISTINCT n.entity_id AS label
+                     ORDER BY n.entity_id
+                     SKIP %d LIMIT %d
+                   $$) AS (label text)""" % (self.graph_name, offset, batch_size)
+            results = await self._iteration_query(query)
+            batch = [result["label"] for result in results]
+            if not all(isinstance(label, str) for label in batch):
+                raise StorageControlPlaneError("Malformed PostgreSQL graph label")
+            if not batch:
+                break
+            yield batch
+            offset += len(batch)
+
+    async def iter_edges(self, batch_size: int):
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        offset = 0
+        while True:
+            query = f"""
+                SELECT
+                    (ag_catalog.agtype_access_operator(VARIADIC ARRAY[a.properties, '"entity_id"'::agtype]))::text AS source,
+                    (ag_catalog.agtype_access_operator(VARIADIC ARRAY[b.properties, '"entity_id"'::agtype]))::text AS target,
+                    r.properties
+                FROM {self.graph_name}."DIRECTED" r
+                JOIN {self.graph_name}.base a ON r.start_id = a.id
+                JOIN {self.graph_name}.base b ON r.end_id = b.id
+                ORDER BY r.id
+                LIMIT {int(batch_size)} OFFSET {int(offset)}
+            """
+            results = await self._iteration_query(query)
+            if not results:
+                break
+            batch: list[dict] = []
+            for result in results:
+                properties = result["properties"]
+                if isinstance(properties, str):
+                    try:
+                        properties = json.loads(properties)
+                    except json.JSONDecodeError as exc:
+                        raise PGGraphQueryException(
+                            {
+                                "message": f"Corrupt edge properties in graph {self.graph_name}: {exc}",
+                                "details": properties[:200],
+                            }
+                        ) from exc
+                edge = dict(properties)
+                edge["source"] = result["source"]
+                edge["target"] = result["target"]
+                batch.append(edge)
+            yield batch
+            offset += len(results)
+
+    async def _iteration_query(self, query):
+        rows = await self.db.query(
+            query, multirows=True, with_age=True, graph_name=self.graph_name
+        )
+        if not isinstance(rows, list):
+            raise StorageControlPlaneError("Incomplete PostgreSQL graph scan")
+        return [self._record_to_dict(row) for row in rows]
 
 
 # Note: Order matters! More specific namespaces (e.g., "full_entities") must come before

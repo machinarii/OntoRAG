@@ -49,6 +49,7 @@ import os
 import sys
 import time
 from typing import Any, Callable, Dict, List
+from contextlib import aclosing
 
 from dotenv import load_dotenv
 
@@ -223,6 +224,71 @@ async def _drop_and_upsert(
     return stats
 
 
+async def _export_rebuild_nodes(graph, batch_size: int) -> list[dict]:
+    """Require a complete fail-loud label scan and every requested node row.
+
+    Legacy get_all_nodes implementations may return partial search results or
+    turn an unavailable index into an empty list. Neither can authorize a drop.
+    """
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+    nodes = []
+    seen = set()
+    async with aclosing(graph.iter_labels(batch_size)) as pages:
+        async for labels in pages:
+            if not isinstance(labels, list) or any(
+                not isinstance(label, str) or not label.strip() for label in labels
+            ):
+                raise RuntimeError(
+                    "Malformed graph label export; vector storage retained"
+                )
+            if len(set(labels)) != len(labels) or seen.intersection(labels):
+                raise RuntimeError(
+                    "Duplicate graph label export; vector storage retained"
+                )
+            rows = await graph.get_nodes_batch(labels)
+            if not isinstance(rows, dict) or set(rows) != set(labels):
+                raise RuntimeError(
+                    "Incomplete graph node export; vector storage retained"
+                )
+            for label in labels:
+                row = rows[label]
+                if not isinstance(row, dict):
+                    raise RuntimeError(
+                        "Malformed graph node export; vector storage retained"
+                    )
+                if row.get("entity_id", label) != label:
+                    raise RuntimeError(
+                        "Graph node identity mismatch; vector storage retained"
+                    )
+                nodes.append({**row, "id": label})
+            seen.update(labels)
+    return nodes
+
+
+async def _export_rebuild_edges(graph, batch_size: int) -> list[dict]:
+    """Read a complete strict edge scan before the vector store is dropped."""
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+    edges = []
+    async with aclosing(graph.iter_edges(batch_size)) as pages:
+        async for batch in pages:
+            if not isinstance(batch, list):
+                raise RuntimeError(
+                    "Malformed graph edge export; vector storage retained"
+                )
+            for edge in batch:
+                if not isinstance(edge, dict) or any(
+                    not isinstance(edge.get(name), str) or not edge[name].strip()
+                    for name in ("source", "target")
+                ):
+                    raise RuntimeError(
+                        "Malformed graph edge export; vector storage retained"
+                    )
+                edges.append(dict(edge))
+    return edges
+
+
 async def rebuild_entities_vdb(
     graph,
     entities_vdb,
@@ -239,7 +305,7 @@ async def rebuild_entities_vdb(
     _ensure_vector_rebuild_supported(entities_vdb)
     from ontorag.operate import _truncate_vdb_content
 
-    nodes = await graph.get_all_nodes()
+    nodes = await _export_rebuild_nodes(graph, batch_size)
     stats = _new_stats("entities", len(nodes))
 
     payloads: Dict[str, Dict[str, Any]] = {}
@@ -300,7 +366,7 @@ async def rebuild_relationships_vdb(
     _ensure_vector_rebuild_supported(relationships_vdb)
     from ontorag.operate import _truncate_vdb_content
 
-    edges = await graph.get_all_edges()
+    edges = await _export_rebuild_edges(graph, batch_size)
     stats = _new_stats("relationships", len(edges))
 
     payloads: Dict[str, Dict[str, Any]] = {}
@@ -438,6 +504,10 @@ async def rebuild_chunks_vdb(
     for batch_no, start in enumerate(range(0, len(chunk_ids), batch_size), start=1):
         batch_ids = chunk_ids[start : start + batch_size]
         records = await text_chunks_kv.get_by_ids(batch_ids)
+        if not isinstance(records, list) or len(records) != len(batch_ids):
+            raise RuntimeError(
+                "Incomplete chunk source read during rebuild; baseline must remain unchanged"
+            )
 
         batch_payload: Dict[str, Dict[str, Any]] = {}
         for chunk_id, record in zip(batch_ids, records):
@@ -560,6 +630,8 @@ class RebuildTool:
     """Interactive CLI for the offline VDB rebuild."""
 
     def __init__(self):
+        self._configuration_manager = None
+        self.contextual_embeddings = False
         self.graph = None
         self.entities_vdb = None
         self.relationships_vdb = None
@@ -730,6 +802,20 @@ class RebuildTool:
 
         print("\nInitializing storages...")
         try:
+            from ontorag.configuration import ConfigurationManager, select_backend
+
+            self.contextual_embeddings = get_env_value(
+                "ENABLE_CONTEXTUAL_EMBEDDINGS", False, bool
+            )
+            self._configuration_manager = ConfigurationManager(
+                self.global_config["working_dir"],
+                self.workspace,
+                select_backend(
+                    os.getenv("ONTORAG_CONFIG_STORAGE"), self.storage_names["kv"]
+                ),
+                maintenance=True,
+            )
+            await self._configuration_manager.open()
             for storage in self.all_storages():
                 await storage.initialize()
         except Exception as e:
@@ -745,6 +831,10 @@ class RebuildTool:
         print(f"- KV Storage:     {self.storage_names['kv']}")
         print(f"- Workspace:      {self.workspace if self.workspace else '(default)'}")
         print(f"- Working Dir:    {self.global_config['working_dir']}")
+        if self.contextual_embeddings:
+            from ontorag.retrieval.index import ContextualVectors
+
+            self.chunks_vdb = ContextualVectors(self.chunks_vdb)
         print("- Connection Status: ✓ Success")
         return True
 
@@ -943,6 +1033,44 @@ class RebuildTool:
             print(f"{BOLD_GREEN}✓ Rebuild completed successfully.{RESET}")
         return had_errors
 
+    async def record_rebuilt_baselines(self, all_stats):
+        """Never change identity metadata on a partial or buffered rebuild."""
+        manager = self._configuration_manager
+        if manager is None:
+            return
+        for stats in all_stats:
+            target = stats["label"]
+            if target not in ("entities", "relationships", "chunks"):
+                raise RuntimeError(f"Unknown rebuild target: {target}")
+            if (
+                stats["errors"]
+                or stats["skipped"]
+                or stats.get("staged", 0)
+                or stats["rebuilt"] != stats["prepared"]
+                or stats["prepared"] + stats["duplicates"] != stats["source_total"]
+            ):
+                raise RuntimeError(
+                    f"Incomplete {target} rebuild; embedding baseline retained"
+                )
+            vdb = getattr(
+                self,
+                {
+                    "entities": "entities_vdb",
+                    "relationships": "relationships_vdb",
+                    "chunks": "chunks_vdb",
+                }[target],
+            )
+            pending = getattr(vdb, "has_pending_index_ops", None)
+            if pending is not None and await pending():
+                raise RuntimeError(
+                    f"Unflushed {target} rebuild; embedding baseline retained"
+                )
+        await manager.record_rebuilt(
+            self.embedding_func,
+            self.contextual_embeddings,
+            targets=[stats["label"] for stats in all_stats],
+        )
+
     async def run(self) -> bool:
         """Run the interactive tool. Returns True on success, False on failure.
 
@@ -1019,6 +1147,8 @@ class RebuildTool:
                 # after a drop must surface a non-zero exit to automation).
                 if self.report_rebuild(all_stats):
                     success = False
+                else:
+                    await self.record_rebuilt_baselines(all_stats)
                 print(f"(rebuild took {time.time() - start:.1f}s)")
 
         except KeyboardInterrupt:
@@ -1031,18 +1161,38 @@ class RebuildTool:
             traceback.print_exc()
             return False
         finally:
+            # Keep the maintenance lease until every backend has finalized,
+            # including when the caller cancels during this cleanup phase.
+            task = asyncio.create_task(self._finalize_resources())
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+
+    async def _finalize_resources(self):
+        interruption = None
+        try:
             for storage in self.all_storages():
                 if storage is not None:
                     try:
                         await storage.finalize()
-                    except Exception:
-                        pass
+                    except BaseException as exc:
+                        if not isinstance(exc, Exception):
+                            interruption = exc
+        finally:
             try:
-                from ontorag.kg.shared_storage import finalize_share_data
+                if self._configuration_manager is not None:
+                    await self._configuration_manager.close()
+            finally:
+                try:
+                    from ontorag.kg.shared_storage import finalize_share_data
 
-                finalize_share_data()
-            except Exception:
-                pass
+                    finalize_share_data()
+                except Exception:
+                    pass
+        if interruption is not None:
+            raise interruption
 
 
 async def async_main() -> bool:

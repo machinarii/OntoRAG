@@ -215,10 +215,10 @@ def download_timeout(
     """Wall-clock timeout context manager for a download call.
 
     Uses the stdlib ``asyncio.timeout()`` on Python 3.11+; that API does
-    not exist on 3.10, which this package's ``requires-python = ">=3.10"``
-    still allows, so 3.10 falls back to the ``async_timeout`` backport
-    instead. The backport is imported lazily, inside this function, rather
-    than at module level: this module is also imported by code with no
+    not exist on 3.10. The legacy backport branch remains for old source
+    checkouts, but supported installations require Python 3.11 or newer.
+    The backport is imported lazily, inside this function, rather than at
+    module level: this module is also imported by code with no
     HTTP/timeout involvement at all (e.g. the native markdown parser via
     ``raw_dir_for_parsed_dir``), and ``async-timeout`` is only declared as
     a dependency for Python <3.11 (see the ``api`` extra in

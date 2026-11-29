@@ -145,3 +145,12 @@ and [Milvus async I/O changes](https://github.com/HKUDS/LightRAG/pull/3943)
 are identified for backend-specific review, not silently merged into this fork's
 storage and purge contracts. No upstream version bump is required for the applied
 parser fix.
+
+## Upstream refresh (2026-11-28)
+
+LightRAG v1.5.8 is now the latest published release. The
+[refresh review](UpstreamLightRAGReview.md) records the compatible ports, adopted breaking changes, and
+remaining upstream work. In particular, OpenSearch now converts Lucene scores
+to raw cosine similarity before applying the configured threshold; re-evaluate
+thresholds previously tuned against the scaled score. The review also maps
+Awesome-Graph-Engineering to concrete ontology, provenance, and evaluation work.

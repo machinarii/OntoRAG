@@ -144,6 +144,9 @@ DEFAULT_SENTENCE_SPLIT_REGEX = r"(?<=[.?!])\s+|(?<=[。？！])"
 # the strategy's purpose.
 DEFAULT_CHUNK_P_SIZE = 2000
 
+# Minimum for new configuration and ingress; persisted snapshots keep their sizes.
+MIN_CHUNK_TOKEN_SIZE = 64
+
 # Paragraph-semantic "drop references" detection defaults (the chunking="P"
 # drop_references option).  DEFAULT_P_REFERENCES_TAIL_N: 0 scans all content
 # blocks for reference headings; a positive value restricts detection to the

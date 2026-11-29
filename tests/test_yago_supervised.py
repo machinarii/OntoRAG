@@ -96,3 +96,20 @@ def test_multi_label_examples_count_for_every_class():
     ]
     prior = NaiveBayesClassPrior().fit(examples, fingerprint="v2")
     assert prior.example_counts[DRUG] == 4 and prior.example_counts[PERSON] == 4
+
+
+def test_snapshot_round_trip_preserves_smoothing_and_is_detached():
+    prior = NaiveBayesClassPrior().fit(EXAMPLES, fingerprint="reviewed-v1")
+    prior.alpha = 0.5
+    snapshot = prior.to_dict()
+    loaded = NaiveBayesClassPrior.from_dict(snapshot)
+    assert loaded.predict_proba("aspirin tablets") == prior.predict_proba(
+        "aspirin tablets"
+    )
+    snapshot["labels"][DRUG] = "Modified export"
+    snapshot["example_counts"][DRUG] = 99
+    assert prior.labels[DRUG] == "Drug"
+    assert loaded.labels[DRUG] == "Drug"
+    assert prior.example_counts[DRUG] == 3
+    with pytest.raises(ValueError, match="schema"):
+        NaiveBayesClassPrior.from_dict({"schema": 99})

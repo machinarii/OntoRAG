@@ -1,3 +1,4 @@
+from ontorag.exceptions import StorageCapabilityError
 import os
 import re
 import json
@@ -8,7 +9,7 @@ import numpy as np
 import configparser
 import asyncio
 
-from typing import Any, ClassVar, Sequence, Union, final
+from typing import AsyncIterator, Any, ClassVar, Sequence, Union, final
 
 from ..base import (
     CURSOR_END,
@@ -48,6 +49,7 @@ from ..constants import (
 from ..exceptions import (
     SourceConflictRepairCASError,
     StorageControlPlaneError,
+    StorageNotInitializedError,
     StorageRecordNotFoundError,
 )
 from .._version import __version__
@@ -589,6 +591,23 @@ class MongoKVStorage(BaseKVStorage):
                 f"[{self.workspace}] Error dropping doc status {self._collection_name}: {e}"
             )
             return {"status": "error", "message": str(e)}
+
+    async def iter_rows(self, *, page_size: int = 200) -> AsyncIterator[dict[str, Any]]:
+        """Stream every row (base contract) through a server cursor whose
+        batch size bounds what is in memory at once. ``_id`` is the document
+        key already; the time defaults match ``get_by_ids``."""
+        if self._data is None:
+            raise StorageNotInitializedError("MongoKVStorage")
+        cursor = self._data.find({}, batch_size=max(1, int(page_size)))
+        try:
+            async for doc in cursor:
+                if not isinstance(doc, dict) or not isinstance(doc.get("_id"), str):
+                    raise StorageControlPlaneError("Malformed MongoDB KV scan row")
+                doc.setdefault("create_time", 0)
+                doc.setdefault("update_time", 0)
+                yield doc
+        finally:
+            await cursor.close()
 
 
 @final
@@ -3786,6 +3805,51 @@ class MongoGraphStorage(BaseGraphStorage):
             )
             return {"status": "error", "message": str(e)}
 
+    async def iter_labels(self, batch_size: int):
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        cursor = self.collection.find({}, {"_id": 1}, batch_size=batch_size).sort(
+            "_id", 1
+        )
+        try:
+            batch: list[str] = []
+            async for doc in cursor:
+                if not isinstance(doc.get("_id"), str):
+                    raise StorageControlPlaneError("Malformed MongoDB graph label")
+                batch.append(doc["_id"])
+                if len(batch) == batch_size:
+                    yield batch
+                    batch = []
+            if batch:
+                yield batch
+
+        finally:
+            await cursor.close()
+
+    async def iter_edges(self, batch_size: int):
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        cursor = self.edge_collection.find({}, batch_size=batch_size)
+        try:
+            batch: list[dict] = []
+            async for edge in cursor:
+                item = dict(edge)
+                item["source"] = item["source_node_id"]
+                item["target"] = item["target_node_id"]
+                if not isinstance(item["source"], str) or not isinstance(
+                    item["target"], str
+                ):
+                    raise StorageControlPlaneError("Malformed MongoDB graph edge")
+                batch.append(item)
+                if len(batch) == batch_size:
+                    yield batch
+                    batch = []
+            if batch:
+                yield batch
+
+        finally:
+            await cursor.close()
+
 
 @dataclass
 class _PendingVectorDoc:
@@ -4618,6 +4682,32 @@ class MongoVectorDBStorage(BaseVectorStorage):
                 f"[{self.workspace}] Error dropping vector storage {self._collection_name}: {e}"
             )
             return {"status": "error", "message": str(e)}
+
+    async def is_empty(self) -> bool:
+        """Whether this container holds no vectors. See ``BaseVectorStorage``.
+
+        **No ``except`` here, on purpose.** Every other read on this class
+        catches its transport errors and answers with a miss, which is why the
+        startup gate could not use them: an outage and an empty container
+        arrive as the same value. This method is the one that must tell them
+        apart, so a failed read propagates and the gate treats it as "no
+        evidence" rather than as emptiness.
+
+        A pending upsert counts as non-empty; ``_pending_vector_deletes`` is
+        not subtracted, because ``True`` is the only answer here that can
+        refuse a deployment.
+        """
+        async with self._flush_lock:
+            if self._pending_vector_docs:
+                return False
+            if self._data is None:
+                raise StorageCapabilityError(
+                    f"[{self.workspace}] MongoDB collection is not connected, "
+                    f"so {self.namespace} cannot be read for emptiness"
+                )
+            collection = self._data
+
+        return await collection.count_documents({}, limit=1) == 0
 
 
 async def get_or_create_collection(db: AsyncDatabase, collection_name: str):

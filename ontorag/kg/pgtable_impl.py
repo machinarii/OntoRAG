@@ -22,6 +22,8 @@ to PGKVStorage and PGVectorStorage.
 
 from __future__ import annotations
 
+from ontorag.exceptions import StorageControlPlaneError
+
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
@@ -1589,3 +1591,74 @@ class PGTableGraphStorage(BaseGraphStorage):
                 [item[2] for item in chunk],
                 sorted({nid for item in chunk for nid in (item[0], item[1])}),
             )
+
+    async def iter_labels(self, batch_size: int):
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        after = ""
+        while True:
+            rows = await self._iteration_fetch(
+                """
+                SELECT id FROM ontorag_graph_nodes
+                WHERE workspace = $1 AND namespace = $2 AND id COLLATE "C" > $3
+                ORDER BY id COLLATE "C" ASC LIMIT $4
+                """,
+                self.workspace,
+                self.namespace,
+                after,
+                batch_size,
+            )
+            if not rows:
+                break
+            batch = [r["id"] for r in rows]
+            yield batch
+            after = batch[-1]
+
+    async def iter_edges(self, batch_size: int):
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        after_source = ""
+        after_target = ""
+        while True:
+            rows = await self._iteration_fetch(
+                """
+                SELECT src_id, tgt_id, properties FROM ontorag_graph_edges
+                WHERE workspace = $1 AND namespace = $2
+                  AND (src_id COLLATE "C" > $3 OR
+                       (src_id = $3 AND tgt_id COLLATE "C" > $4))
+                ORDER BY src_id COLLATE "C" ASC, tgt_id COLLATE "C" ASC
+                LIMIT $5
+                """,
+                self.workspace,
+                self.namespace,
+                after_source,
+                after_target,
+                batch_size,
+            )
+            if not rows:
+                break
+            yield [
+                {
+                    **self._iteration_properties(row["properties"]),
+                    "source": row["src_id"],
+                    "target": row["tgt_id"],
+                }
+                for row in rows
+            ]
+            after_source = rows[-1]["src_id"]
+            after_target = rows[-1]["tgt_id"]
+
+    async def _iteration_fetch(self, sql, *args):
+        rows = await self._with_retry(
+            lambda: self._db.query(sql, list(args), multirows=True)
+        )
+        if not isinstance(rows, list):
+            raise StorageControlPlaneError("Incomplete PostgreSQL graph scan")
+        return rows
+
+    @staticmethod
+    def _iteration_properties(value):
+        value = json.loads(value) if isinstance(value, str) else value
+        if not isinstance(value, dict):
+            raise StorageControlPlaneError("Malformed PostgreSQL graph edge properties")
+        return value

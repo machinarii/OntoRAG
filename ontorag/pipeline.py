@@ -17,6 +17,7 @@ import inspect
 import json
 
 import mimetypes
+import sys
 import threading
 import time
 import traceback
@@ -78,6 +79,12 @@ from ontorag.kg.shared_storage import (
 from ontorag import pipeline_metrics
 from ontorag.kg.pipeline_ingress import PipelineIngressMessage
 from ontorag.operate import merge_nodes_and_edges
+from ontorag.operation_trace import (
+    OperationSpan,
+    cancel_current_operation,
+    fail_current_operation,
+    trace_operation,
+)
 from ontorag.parser.base import ParseContext
 from ontorag.parser.exceptions import (
     ParsePipelineCancelled,
@@ -543,6 +550,9 @@ class _BatchRunContext:
     # ``None`` disables the check and exists only for call paths that construct
     # a context outside a reservation (tests).
     run_owner_token: str | None = None
+    # Lightweight trace linkage crosses worker queues separately from document
+    # metadata. Entries leave this map when the next stage consumes them.
+    operation_traces: dict[str, OperationSpan] = field(default_factory=dict)
 
 
 class _PipelineMixin:
@@ -953,12 +963,19 @@ class _PipelineMixin:
             from ontorag.parser.routing import (
                 resolve_chunk_options,
                 slim_chunk_options,
+                validate_chunk_token_sizes,
             )
 
             doc_options = _process_options_at(index)
             if chunk_options is not None:
-                return slim_chunk_options(chunk_options[index], doc_options)
-            return resolve_chunk_options(self.addon_params, process_options=doc_options)
+                snapshot = slim_chunk_options(chunk_options[index], doc_options)
+            else:
+                snapshot = resolve_chunk_options(
+                    self.addon_params, process_options=doc_options
+                )
+            # Validate at ingress, never while retrying a persisted snapshot.
+            validate_chunk_token_sizes(snapshot)
+            return snapshot
 
         # 1. Validate ids and build contents (when ontorag: no content dedup, content may be empty)
         if ids is not None:
@@ -4185,6 +4202,14 @@ class _PipelineMixin:
         """
         while True:
             item = await in_q.get()
+            operation = trace_operation(
+                self,
+                item[0],
+                "parse",
+                parent=ctx.operation_traces.pop(item[0], None),
+            )
+            operation.__enter__()
+            handed_off = False
             # Best-effort engine attribution for the FAILED metadata when the
             # failure happens before the per-doc engine is resolved below.
             resolved_engine_w: str | None = None
@@ -4520,6 +4545,7 @@ class _PipelineMixin:
                 # body from full_docs by doc_id.
                 parsed_data_w.pop("content", None)
                 await ctx.q_analyze.put((doc_id_w, status_doc_w, parsed_data_w))
+                handed_off = True
             except (PipelineCancelledException, ParsePipelineCancelled):
                 # Cancellation raised from inside the parse engine (future-
                 # proofing — engines do not generally call
@@ -4537,6 +4563,7 @@ class _PipelineMixin:
                     pipeline_status_lock=ctx.pipeline_status_lock,
                 )
             except Exception as e:
+                fail_current_operation(e)
                 logger.error(f"Parse worker failed ({engine}): {e}")
                 # Mirror the pre-deferral enqueue-time error documents:
                 # content_summary (when empty) + metadata error_type /
@@ -4567,6 +4594,9 @@ class _PipelineMixin:
                     )
             finally:
                 in_q.task_done()
+                operation.__exit__(*sys.exc_info())
+                if handed_off and operation.recorder is not None:
+                    ctx.operation_traces[item[0]] = operation
 
     @staticmethod
     def _analyze_truncation_metadata_extra(
@@ -4599,6 +4629,14 @@ class _PipelineMixin:
         """
         while True:
             item = await ctx.q_analyze.get()
+            operation = trace_operation(
+                self,
+                item[0],
+                "analyze",
+                parent=ctx.operation_traces.pop(item[0], None),
+            )
+            operation.__enter__()
+            handed_off = False
             try:
                 doc_id_w, status_doc_w, parsed_data_w = item
                 file_path_w = getattr(status_doc_w, "file_path", "unknown_source")
@@ -4683,6 +4721,7 @@ class _PipelineMixin:
                         file_path=file_path_w,
                     )
                 await ctx.q_process.put((doc_id_w, status_doc_w, analyzed))
+                handed_off = True
             except PipelineCancelledException:
                 # In-flight cancellation surfaced from analyze_multimodal
                 # (poll loop detected cancellation_requested mid-VLM).
@@ -4706,6 +4745,7 @@ class _PipelineMixin:
                 # MultimodalAnalysisError (raised by analyze_multimodal under
                 # the new hard-failure contract) would leave the doc stuck in
                 # ANALYZING forever.
+                fail_current_operation(e)
                 logger.error(f"Analyze worker failed: {e}")
                 try:
                     await self._upsert_doc_status_transition(
@@ -4733,11 +4773,21 @@ class _PipelineMixin:
                     )
             finally:
                 ctx.q_analyze.task_done()
+                operation.__exit__(*sys.exc_info())
+                if handed_off and operation.recorder is not None:
+                    ctx.operation_traces[item[0]] = operation
 
     async def _process_worker(self, ctx: _BatchRunContext) -> None:
         """Layer 3 worker: dispatch each ready document to single-doc processing."""
         while True:
             item = await ctx.q_process.get()
+            operation = trace_operation(
+                self,
+                item[0],
+                "process",
+                parent=ctx.operation_traces.pop(item[0], None),
+            )
+            operation.__enter__()
             try:
                 doc_id_w, status_doc_w, parsed_data_w = item
                 await self.process_single_document(
@@ -4756,6 +4806,7 @@ class _PipelineMixin:
                 # keep draining so the batch winds down cleanly. CancelledError
                 # is a BaseException, not caught here, so a normal worker
                 # cancellation at batch end still propagates.
+                fail_current_operation(e)
                 logger.error(f"Unhandled error in process worker; aborting batch: {e}")
                 logger.error(traceback.format_exc())
                 async with ctx.pipeline_status_lock:
@@ -4770,6 +4821,7 @@ class _PipelineMixin:
                     )
             finally:
                 ctx.q_process.task_done()
+                operation.__exit__(*sys.exc_info())
 
     # ============================================================
     # Single-document state machine
@@ -4832,6 +4884,8 @@ class _PipelineMixin:
             return chunk_fields_from_status_doc(status_doc)
 
         async with ctx.semaphore:
+            extract_operation = trace_operation(self, doc_id, "extract")
+            extract_operation.__enter__()
             try:
                 # Resolve file_path from full_docs before honoring a queued
                 # cancellation so corrupted doc_status placeholders do not
@@ -5492,10 +5546,14 @@ class _PipelineMixin:
                     pipeline_status=ctx.pipeline_status,
                     pipeline_status_lock=ctx.pipeline_status_lock,
                 )
+            finally:
+                extract_operation.__exit__(*sys.exc_info())
 
             # Concurrency is controlled by keyed lock for individual
             # entities and relationships.
             if file_extraction_stage_ok:
+                merge_operation = trace_operation(self, doc_id, "merge")
+                merge_operation.__enter__()
                 try:
                     await self._raise_if_cancelled(
                         ctx.pipeline_status, ctx.pipeline_status_lock
@@ -5525,7 +5583,9 @@ class _PipelineMixin:
                             total_files=ctx.total_files,
                             file_path=file_path,
                             on_anchors_durable=partial(
-                                self._mark_graph_mutation_started, doc_id, status_doc
+                                self._mark_graph_mutation_started,
+                                doc_id,
+                                status_doc,
                             ),
                             truncation_tally=truncation_tally,
                         )
@@ -5643,6 +5703,8 @@ class _PipelineMixin:
                         pipeline_status=ctx.pipeline_status,
                         pipeline_status_lock=ctx.pipeline_status_lock,
                     )
+                finally:
+                    merge_operation.__exit__(*sys.exc_info())
 
     async def _purge_stale_extraction_if_resuming(
         self,
@@ -5956,6 +6018,7 @@ class _PipelineMixin:
         the FAILED write — the analyze worker uses it to keep an accepted
         truncated sibling analysis visible on the cancelled document.
         """
+        cancel_current_operation()
         status_snapshot = pipeline_status.copy()
         error_msg = (
             f"{self._cancellation_label(status_snapshot)} during "
@@ -6005,6 +6068,7 @@ class _PipelineMixin:
         flushes the LLM response cache, and writes a FAILED status row that
         preserves the failed chunks snapshot and processing-time metadata.
         """
+        fail_current_operation(error)
         if isinstance(error, PipelineCancelledException):
             cancel_label = self._cancellation_label(pipeline_status.copy())
             # The cancel exceptions raised by the merge/summary stages hardcode a

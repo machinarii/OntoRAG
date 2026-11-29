@@ -864,7 +864,7 @@ def parse_args() -> argparse.Namespace:
     # Add environment variables that were previously read directly
     args.cors_origins = get_env_value("CORS_ORIGINS", "*")
     args.summary_language = get_env_value("SUMMARY_LANGUAGE", DEFAULT_SUMMARY_LANGUAGE)
-    args.whitelist_paths = get_env_value("WHITELIST_PATHS", "/health,/api/*")
+    args.whitelist_paths = get_env_value("WHITELIST_PATHS", "/health")
 
     # Single authoritative switch for the interactive API documentation
     # surfaces (/docs, /docs/oauth2-redirect, /redoc, /openapi.json and the
@@ -993,6 +993,11 @@ def parse_args() -> argparse.Namespace:
 
     ollama_server_infos.ONTORAG_NAME = args.simulated_model_name
     ollama_server_infos.ONTORAG_TAG = args.simulated_model_tag
+
+    if args.workspace and args.workspace.startswith("$"):
+        raise ValueError(
+            "Workspace names starting with $ are reserved; use the previously sanitized name explicitly"
+        )
 
     # Sanitize workspace: only alphanumeric characters and underscores are allowed
     if args.workspace:

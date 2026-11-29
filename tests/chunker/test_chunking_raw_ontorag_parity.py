@@ -36,6 +36,7 @@ guard the contract end-to-end:
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -104,7 +105,8 @@ def _new_rag(tmp_path: Path, **kwargs) -> OntoRAG:
 
     return OntoRAG(
         working_dir=str(tmp_path),
-        workspace=f"chunking-parity-{tmp_path.name}",
+        workspace="chunking-parity-"
+        + hashlib.sha256(str(tmp_path.resolve()).encode()).hexdigest()[:16],
         llm_model_func=_mock_llm,
         embedding_func=EmbeddingFunc(
             embedding_dim=32,

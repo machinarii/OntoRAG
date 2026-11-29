@@ -49,7 +49,7 @@ describe('BFCache consumers', () => {
       expect(source).not.toContain('addEventListener(\'beforeunload\'')
     }
 
-    expect(appSource).toContain('[enableHealthCheck, apiKeyAlertOpen, pageRestoreGeneration]')
+    expect(appSource).toContain('[enableHealthCheck, pageRestoreGeneration]')
     expect(documentManagerSource).toContain(
       'pipelineActive, pageRestoreGeneration, startPollingInterval'
     )

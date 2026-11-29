@@ -417,6 +417,17 @@ class JsonKVStorage(BaseKVStorage):
             if any_deleted:
                 await set_all_update_flags(self.namespace, workspace=self.workspace)
 
+    async def iter_rows(self, *, page_size: int = 200):
+        """Strict enumeration for configuration adoption and offline tooling."""
+        if self._storage_lock is None:
+            raise StorageNotInitializedError("JsonKVStorage")
+        async with self._storage_lock:
+            keys = list(self._data.keys())
+        for key in keys:
+            row = await self.get_by_id_strict(key)
+            if row is not None:
+                yield {**row, "_id": key}
+
     async def is_empty(self) -> bool:
         """Check if the storage is empty
 

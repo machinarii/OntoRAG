@@ -5,6 +5,7 @@ import pytest
 
 from ontorag import OntoRAG, QueryParam
 from ontorag.base import DocStatus
+from ontorag.exceptions import StorageCapabilityError, VectorStorageEmptyError
 from ontorag.kg import STORAGE_IMPLEMENTATIONS, STORAGES
 from ontorag.kg.factory import get_storage_class
 from ontorag.kg.noop_vector_db_impl import NoopVectorDBStorage
@@ -125,12 +126,12 @@ async def test_graph_only_query_reports_vector_storage_failure(tmp_path) -> None
     )
     await rag.initialize_storages()
 
-    result = await rag.aquery_llm("question", QueryParam(mode="naive"))
+    with pytest.raises(StorageCapabilityError) as exc:
+        await rag.aquery_llm("question", QueryParam(mode="naive"))
 
-    assert result["status"] == "failure"
-    assert "NoopVectorDBStorage" in result["message"]
-    assert "persistent vector storage" in result["message"]
-    assert "ontorag-rebuild-vdb" in result["message"]
+    assert "NoopVectorDBStorage" in str(exc.value)
+    assert "persistent vector storage" in str(exc.value)
+    assert "ontorag-rebuild-vdb" in str(exc.value)
     await rag.finalize_storages()
 
 
@@ -196,33 +197,81 @@ async def test_graph_only_normal_ingestion_rebuilds_into_nano_vector_storage(
     assert failing_embedding.call_count == 0
     await graph_only_rag.finalize_storages()
 
-    indexed_rag = OntoRAG(
-        working_dir=str(tmp_path),
-        workspace=workspace,
-        vector_storage="NanoVectorDBStorage",
-        llm_model_func=AsyncMock(return_value=""),
-        embedding_func=EmbeddingFunc(
-            embedding_dim=8,
-            max_token_size=512,
-            func=DeterministicEmbedding(),
-        ),
-    )
-    await indexed_rag.initialize_storages()
+    def make_indexed_rag():
+        return OntoRAG(
+            working_dir=str(tmp_path),
+            workspace=workspace,
+            vector_storage="NanoVectorDBStorage",
+            llm_model_func=AsyncMock(return_value=""),
+            embedding_func=EmbeddingFunc(
+                embedding_dim=8,
+                max_token_size=512,
+                func=DeterministicEmbedding(),
+            ),
+        )
 
-    entity_stats = await rebuild_entities_vdb(
-        indexed_rag.chunk_entity_relation_graph,
-        indexed_rag.entities_vdb,
-        indexed_rag._build_global_config(),
+    # Serving an empty index over completed source data must refuse.
+    refused_rag = make_indexed_rag()
+    with pytest.raises(VectorStorageEmptyError):
+        await refused_rag.initialize_storages()
+
+    # Offline maintenance opens the stores themselves, rebuilds and flushes
+    # them, then permits a fresh serving instance to run the normal gate.
+    from ontorag.configuration import ConfigurationManager
+    from ontorag.kg.json_kv_impl import JsonKVStorage
+    from ontorag.kg.nano_vector_db_impl import NanoVectorDBStorage
+    from ontorag.kg.networkx_impl import NetworkXStorage
+    from ontorag.namespace import NameSpace
+
+    maintenance = ConfigurationManager(
+        tmp_path, workspace, "JsonKVStorage", maintenance=True
     )
-    relationship_stats = await rebuild_relationships_vdb(
-        indexed_rag.chunk_entity_relation_graph,
-        indexed_rag.relationships_vdb,
-        indexed_rag._build_global_config(),
+    await maintenance.open()
+    actual_embedding = EmbeddingFunc(
+        embedding_dim=8, max_token_size=512, func=DeterministicEmbedding()
     )
-    chunk_stats = await rebuild_chunks_vdb(
-        indexed_rag.text_chunks,
-        indexed_rag.chunks_vdb,
+    config = graph_only_rag._build_global_config()
+    config["embedding_func"] = actual_embedding
+    common = {
+        "workspace": workspace,
+        "global_config": config,
+        "embedding_func": actual_embedding,
+    }
+    graph = NetworkXStorage(
+        namespace=NameSpace.GRAPH_STORE_CHUNK_ENTITY_RELATION, **common
     )
+    chunks = JsonKVStorage(namespace=NameSpace.KV_STORE_TEXT_CHUNKS, **common)
+    entities_vdb = NanoVectorDBStorage(
+        namespace=NameSpace.VECTOR_STORE_ENTITIES,
+        meta_fields={"entity_name", "source_id", "content", "file_path"},
+        **common,
+    )
+    relationships_vdb = NanoVectorDBStorage(
+        namespace=NameSpace.VECTOR_STORE_RELATIONSHIPS,
+        meta_fields={"src_id", "tgt_id", "source_id", "content", "file_path"},
+        **common,
+    )
+    chunks_vdb = NanoVectorDBStorage(
+        namespace=NameSpace.VECTOR_STORE_CHUNKS,
+        meta_fields={"full_doc_id", "content", "file_path"},
+        **common,
+    )
+    stores = [graph, chunks, entities_vdb, relationships_vdb, chunks_vdb]
+    try:
+        for store in stores:
+            await store.initialize()
+        entity_stats = await rebuild_entities_vdb(graph, entities_vdb, config)
+        relationship_stats = await rebuild_relationships_vdb(
+            graph, relationships_vdb, config
+        )
+        chunk_stats = await rebuild_chunks_vdb(chunks, chunks_vdb)
+    finally:
+        for store in reversed(stores):
+            await store.finalize()
+        await maintenance.close()
+
+    indexed_rag = make_indexed_rag()
+    await indexed_rag.initialize_storages()
 
     entity_ids = [
         compute_mdhash_id("Alice", prefix="ent-"),

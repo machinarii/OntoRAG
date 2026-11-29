@@ -3,7 +3,7 @@ import logging
 import asyncio
 import time
 import hashlib
-from typing import Any, ClassVar, final, Sequence, Union
+from typing import AsyncIterator, Any, ClassVar, final, Sequence, Union
 from dataclasses import dataclass
 import pipmaster as pm
 import configparser
@@ -724,6 +724,47 @@ class RedisKVStorage(BaseKVStorage):
                 logger.info(
                     f"[{self.workspace}] Migrated {migration_count} legacy cache entries to flattened structure in Redis"
                 )
+
+    async def iter_rows(self, *, page_size: int = 200) -> AsyncIterator[dict[str, Any]]:
+        """Stream every row (base contract): SCAN the namespace prefix a page
+        of keys at a time and read each page through ``get_by_ids`` so the
+        rows come out exactly as a point read would shape them.
+
+        SCAN may return a key twice while the keyspace is rehashing; that is
+        the best-effort snapshot the base contract allows, and a caller that
+        needs uniqueness de-duplicates on ``_id``.
+        """
+        prefix = f"{self.final_namespace}:"
+        pattern = (
+            "".join("\\" + char if char in "\\*?[]" else char for char in prefix) + "*"
+        )
+        page_size = max(1, int(page_size))
+        async with self._get_redis_connection() as redis:
+            cursor = 0
+            while True:
+                cursor, keys = await redis.scan(cursor, match=pattern, count=page_size)
+                # SCAN's COUNT is a hint: bound follow-up reads even if Redis
+                # returns an oversized compact-encoding page.
+                for offset in range(0, len(keys), page_size):
+                    names = [
+                        k.decode() if isinstance(k, bytes) else k
+                        for k in keys[offset : offset + page_size]
+                    ]
+                    if not all(name.startswith(prefix) for name in names):
+                        raise StorageControlPlaneError(
+                            "Redis scan escaped its namespace"
+                        )
+                    ids = [name[len(prefix) :] for name in names]
+                    values = await self.get_by_ids(ids)
+                    if len(values) != len(ids):
+                        raise StorageControlPlaneError("Incomplete Redis KV scan page")
+                    for row_id, row in zip(ids, values):
+                        if row is None:
+                            continue
+                        row["_id"] = row_id
+                        yield row
+                if cursor == 0:
+                    break
 
 
 @final

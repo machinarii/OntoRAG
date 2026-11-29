@@ -144,6 +144,8 @@ By default, rerunning the setup preserves unchanged wizard-managed compose servi
 
 ### Install  OntoRAG Core
 
+Requires Python 3.11 or newer. See [runtime migration](docs/RuntimeMigration158.md) for the Python and chunk-size changes.
+
 * Install from source (Recommended)
 
 ```bash
@@ -244,6 +246,11 @@ OntoRAG Server includes a multimodal document pipeline for PDFs, Office document
 
 ## Sources & Attribution
 
+See the [LightRAG refresh and graph-engineering review](docs/UpstreamLightRAGReview.md)
+for v1.5.8 ports, adopted breaking changes, remaining upstream work, and opportunities identified
+from [Awesome-Graph-Engineering](https://github.com/DEEP-JLU/Awesome-Graph-Engineering).
+
+
 **Upstream:**
 - [HKUDS/LightRAG](https://github.com/HKUDS/LightRAG) — the base RAG framework this fork extends. arXiv: [2410.05779](https://arxiv.org/abs/2410.05779).
 
@@ -257,3 +264,7 @@ OntoRAG Server includes a multimodal document pipeline for PDFs, Office document
 - [PyMuPDF](https://pymupdf.readthedocs.io/) — PDF rendering for pdf2md. **AGPL-3.0** (or a commercial licence from Artifex); installed only through the optional `ontorag[pdf2md]` extra, never by the base install.
 - [OCRmyPDF](https://ocrmypdf.readthedocs.io/) — in-place OCR of scanned PDFs (MPL-2.0), driving [Tesseract](https://github.com/tesseract-ocr/tesseract) (Apache-2.0) by default; optional recognizer plugins (`ocrmypdf-appleocr`, `ocrmypdf-easyocr`, `ocrmypdf-paddleocr`) carry their own licences. Also part of the `[pdf2md]` extra; Tesseract and Ghostscript (AGPL-3.0) are system packages.
 - [LibreOffice](https://www.libreoffice.org/) (MPL-2.0) — optional system dependency pdf2md uses to convert DOC / ODT / RTF to DOCX.
+
+Before upgrading an existing deployment, read the [LightRAG 1.5.8 adoption guide](docs/UpgradeLightRAG158.md).
+
+Graph-engineering extensions: [evaluation, ontology validation, operation traces, bounded paths and reviewed taxonomy feedback](docs/GraphEngineering.md).

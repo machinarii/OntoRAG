@@ -172,3 +172,123 @@ async def test_extract_keywords_only_partitions_cache_by_keyword_llm_identity():
     assert second_ll == ["rag"]
     assert calls == 2
     assert len(cache._store) == 2
+
+
+@pytest.mark.parametrize("prefix", ["{}\nLet me correct that: ", "Result #1: "])
+def test_repeated_or_numbered_keyword_answer_recovers_real_keywords(prefix):
+    response = prefix + '{"high_level_keywords": ["AI"], "low_level_keywords": ["RAG"]}'
+    assert _parse_keywords_payload(response) == (True, ["AI"], ["RAG"])
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        '[{"high_level_keywords": ["AI"]}]',
+        '[{"high_level_keywords": ["AI"]},]',
+    ],
+)
+def test_keyword_array_is_not_promoted_to_object(response):
+    assert _parse_keywords_payload(response) == (False, [], [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode, formats",
+    [
+        ("auto", [{"type": "json_object"}, None]),
+        ("none", [None]),
+    ],
+)
+async def test_keyword_json_policy_recovers_provider_format_rejection(mode, formats):
+    calls = []
+
+    async def complete(prompt, **kwargs):
+        calls.append((prompt, kwargs))
+        if "response_format" in kwargs:
+            raise ValueError("'response_format.type' must be 'json_schema' or 'text'")
+        return '{"high_level_keywords": ["AI"], "low_level_keywords": []}'
+
+    config = _keyword_global_config("model-a", keyword_func=complete)
+    config["keyword_extraction_json_mode"] = mode
+    cache = _FakeKVStorage()
+    assert await extract_keywords_only("hello", QueryParam(), config, cache) == (
+        ["AI"],
+        [],
+    )
+    assert [kwargs.get("response_format") for _, kwargs in calls] == formats
+    assert all(kwargs["_priority"] == calls[0][1]["_priority"] for _, kwargs in calls)
+    assert len({prompt for prompt, _ in calls}) == 1
+    # Successful normalized fallback is reusable; no second provider request.
+    assert await extract_keywords_only("hello", QueryParam(), config, cache) == (
+        ["AI"],
+        [],
+    )
+    assert len(calls) == len(formats)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode, error",
+    [
+        ("json_object", ValueError("response_format unsupported")),
+        ("auto", TimeoutError("response_format unsupported")),
+        ("auto", ConnectionError("response_format unsupported")),
+        ("auto", ValueError("invalid_request_error: context length exceeded")),
+        (
+            "auto",
+            ValueError(
+                "response_format requested; invalid_request_error: quota exceeded"
+            ),
+        ),
+    ],
+)
+async def test_keyword_fallback_does_not_hide_other_errors(mode, error):
+    from unittest.mock import AsyncMock
+
+    complete = AsyncMock(side_effect=error)
+    config = _keyword_global_config("model-a", keyword_func=complete)
+    config["keyword_extraction_json_mode"] = mode
+    with pytest.raises(type(error)) as caught:
+        await extract_keywords_only("hello", QueryParam(), config)
+    assert caught.value is error
+    assert complete.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_keyword_fallback_failure_propagates_without_another_retry():
+    from unittest.mock import AsyncMock
+
+    failure = RuntimeError("provider unavailable")
+    complete = AsyncMock(
+        side_effect=[ValueError("response_format unsupported"), failure]
+    )
+    config = _keyword_global_config("model-a", keyword_func=complete)
+    with pytest.raises(RuntimeError) as caught:
+        await extract_keywords_only("hello", QueryParam(), config)
+    assert caught.value is failure
+    assert complete.await_count == 2
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 500, 503])
+def test_provider_failure_status_never_qualifies_for_format_retry(status):
+    from ontorag.operate import _is_unsupported_response_format_error
+
+    error = RuntimeError("response_format unsupported")
+    error.status_code = status
+    assert not _is_unsupported_response_format_error(error)
+
+
+def test_keyword_json_mode_is_normalized_in_core_config(tmp_path, monkeypatch):
+    from ontorag import OntoRAG
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("KEYWORD_EXTRACTION_JSON_MODE", " NONE ")
+    rag = OntoRAG(
+        working_dir=str(tmp_path),
+        vector_storage="NoopVectorDBStorage",
+        llm_model_func=AsyncMock(return_value="{}"),
+    )
+    assert rag.keyword_extraction_json_mode == "none"
+    assert rag._build_global_config()["keyword_extraction_json_mode"] == "none"
+    with pytest.raises(ValueError, match="KEYWORD_EXTRACTION_JSON_MODE"):
+        OntoRAG(working_dir=str(tmp_path), keyword_extraction_json_mode="typo")

@@ -163,9 +163,9 @@ def test_chunking_config_rejects_malformed(body):
 
 
 def test_chunking_config_defaults_to_fixed_token():
-    cfg = TextChunkingConfig.model_validate({"params": {"chunk_token_size": 500}})
+    cfg = TextChunkingConfig.model_validate({"params": {"chunk_token_size": 640}})
     assert cfg.strategy == "fixed_token"
-    assert cfg.params == {"chunk_token_size": 500}
+    assert cfg.params == {"chunk_token_size": 640}
 
 
 def test_chunking_config_normalizes_to_supplied_keys_only():
@@ -251,10 +251,10 @@ def test_chunking_config_keeps_real_value_drops_sibling_null():
     cfg = TextChunkingConfig.model_validate(
         {
             "strategy": "fixed_token",
-            "params": {"chunk_token_size": 500, "split_by_character": None},
+            "params": {"chunk_token_size": 640, "split_by_character": None},
         }
     )
-    assert cfg.params == {"chunk_token_size": 500}
+    assert cfg.params == {"chunk_token_size": 640}
 
 
 def test_insert_text_request_rejects_malformed_chunking():
@@ -415,7 +415,7 @@ def test_resolve_rejects_size_below_inherited_overlap(monkeypatch):
     addon = {"chunker": default_chunker_config()}
     assert addon["chunker"]["fixed_token"]["chunk_overlap_token_size"] == 100
     cfg = TextChunkingConfig.model_validate(
-        {"strategy": "fixed_token", "params": {"chunk_token_size": 50}}
+        {"strategy": "fixed_token", "params": {"chunk_token_size": 64}}
     )
     with pytest.raises(ValueError, match="chunk_overlap_token_size"):
         _resolve_text_chunking(cfg, _stub_rag(addon))
@@ -442,12 +442,12 @@ def test_resolve_skips_overlap_check_for_delimiter_only(monkeypatch):
             "params": {
                 "split_by_character": "\n\n",
                 "split_by_character_only": True,
-                "chunk_token_size": 50,
+                "chunk_token_size": 64,
             },
         }
     )
     _, chunk_options = _resolve_text_chunking(cfg, _stub_rag(addon))
-    assert chunk_options["fixed_token"]["chunk_token_size"] == 50
+    assert chunk_options["fixed_token"]["chunk_token_size"] == 64
 
 
 def test_resolve_enforces_overlap_when_only_flag_without_delimiter(monkeypatch):
@@ -460,7 +460,7 @@ def test_resolve_enforces_overlap_when_only_flag_without_delimiter(monkeypatch):
     cfg = TextChunkingConfig.model_validate(
         {
             "strategy": "fixed_token",
-            "params": {"split_by_character_only": True, "chunk_token_size": 50},
+            "params": {"split_by_character_only": True, "chunk_token_size": 64},
         }
     )
     with pytest.raises(ValueError, match="chunk_overlap_token_size"):
@@ -889,7 +889,7 @@ def test_insert_text_returns_422_on_nonfinite_breakpoint_amount(monkeypatch, bad
 
 
 def test_insert_text_returns_422_when_size_below_inherited_overlap(monkeypatch):
-    # chunk_token_size=50 in the request, overlap=100 inherited from the
+    # chunk_token_size=64 in the request, overlap=100 inherited from the
     # rag's addon_params (not in the request). The model can't catch this;
     # the handler's synchronous _resolve_text_chunking must, BEFORE any
     # background work is scheduled.
@@ -906,7 +906,7 @@ def test_insert_text_returns_422_when_size_below_inherited_overlap(monkeypatch):
         json={
             "text": "hello",
             "file_source": "a.md",
-            "chunking": {"strategy": "fixed_token", "params": {"chunk_token_size": 50}},
+            "chunking": {"strategy": "fixed_token", "params": {"chunk_token_size": 64}},
         },
     )
     assert resp.status_code == 422
@@ -925,7 +925,7 @@ def test_insert_text_returns_422_when_size_below_inherited_overlap(monkeypatch):
                 "file_source": "a.md",
                 "chunking": {
                     "strategy": "fixed_token",
-                    "params": {"chunk_token_size": 50},
+                    "params": {"chunk_token_size": 64},
                 },
             },
         ),
@@ -936,7 +936,7 @@ def test_insert_text_returns_422_when_size_below_inherited_overlap(monkeypatch):
                 "file_sources": ["a.md"],
                 "chunking": {
                     "strategy": "fixed_token",
-                    "params": {"chunk_token_size": 50},
+                    "params": {"chunk_token_size": 64},
                 },
             },
         ),
@@ -1102,10 +1102,41 @@ def test_insert_text_allows_small_size_for_delimiter_only(monkeypatch):
                 "params": {
                     "split_by_character": "\n\n",
                     "split_by_character_only": True,
-                    "chunk_token_size": 50,
+                    "chunk_token_size": 64,
                 },
             },
         },
     )
     assert resp.status_code == 200
-    assert captured["chunking"].params["chunk_token_size"] == 50
+    assert captured["chunking"].params["chunk_token_size"] == 64
+
+
+@pytest.mark.parametrize(
+    "strategy",
+    [
+        "fixed_token",
+        "recursive_character",
+        "semantic_vector",
+        "paragraph_semantic",
+        "custom",
+    ],
+)
+@pytest.mark.parametrize("size", [1, 32, 63])
+def test_new_chunk_params_reject_sizes_below_minimum(strategy, size):
+    with pytest.raises(ValidationError):
+        TextChunkingConfig(strategy=strategy, params={"chunk_token_size": size})
+
+
+@pytest.mark.parametrize(
+    "strategy",
+    [
+        "fixed_token",
+        "recursive_character",
+        "semantic_vector",
+        "paragraph_semantic",
+        "custom",
+    ],
+)
+def test_new_chunk_params_accept_minimum_size(strategy):
+    config = TextChunkingConfig(strategy=strategy, params={"chunk_token_size": 64})
+    assert config.params["chunk_token_size"] == 64

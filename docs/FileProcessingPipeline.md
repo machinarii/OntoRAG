@@ -235,11 +235,13 @@ notes.[-R(chunk_ts=800,chunk_ol=80)].md                            # filename hi
 ONTORAG_PARSER=pdf:legacy-R(chunk_ts=800,chunk_ol=80);*:legacy-R  # rule
 ```
 
+New configuration and ingestion require chunk sizes of at least 64 tokens. Previously stored snapshots and filename hints below 64 remain valid for processing, retry, and document identity. See [Runtime migration](RuntimeMigration158.md).
+
 Currently supported parameters (canonical name / short alias):
 
 | Parameter | Alias | Strategies | Type | Meaning |
 | --- | --- | --- | --- | --- |
-| `chunk_token_size` | `chunk_ts` | F / R / V / P / C | int (≥ 1) | Per-strategy chunk size |
+| `chunk_token_size` | `chunk_ts` | F / R / V / P / C | int (≥ 64) | Per-strategy chunk size |
 | `chunk_overlap_token_size` | `chunk_ol` | F / R / P / C | int (≥ 0) | Overlap between chunks (V has no overlap) |
 | `drop_references` | `drop_rf` | P | bool | Drop matching reference blocks before chunking, e.g. `paper.[-P(drop_rf=true)].pdf`. As a boolean it may be written bare: `paper.[-P(drop_rf)].pdf` means `drop_rf=true` |
 

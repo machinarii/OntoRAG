@@ -171,6 +171,10 @@ class QueryRequest(BaseModel):
     enable_lexical: bool = False
     fuse_retrieval: bool = False
     rewrite_followups: bool = False
+    graph_expansion_hops: int = Field(default=0, ge=0, le=3)
+    graph_expansion_max_candidates: int = Field(default=40, ge=1, le=200)
+    graph_expansion_max_calls: int = Field(default=12, ge=1, le=50)
+    graph_expansion_timeout: float = Field(default=1.0, gt=0, le=10)
     context_neighbors: int = Field(default=0, ge=0, le=3)
     diversify_context: bool = False
     document_version: Optional[str] = Field(default=None, min_length=1, max_length=200)
@@ -769,7 +773,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                 yield f"{json.dumps({'response': chunk})}\n"
                     except Exception as e:
                         logger.error(f"Streaming error: {str(e)}")
-                        yield f"{json.dumps({'error': str(e)})}\n"
+                        yield f"{json.dumps({'error': internal_server_error(e).detail})}\n"
             else:
                 # Non-streaming: complete response in one message
                 response_content = llm_response.get("content", "")
@@ -1117,7 +1121,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                 f"Error in progress-enabled streaming query: {str(e)}",
                                 exc_info=True,
                             )
-                            yield f"{json.dumps({'error': str(e)})}\n"
+                            yield f"{json.dumps({'error': internal_server_error(e).detail})}\n"
                             return
 
                         # Yield references + LLM response chunks + response_time.

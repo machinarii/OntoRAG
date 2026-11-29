@@ -325,7 +325,7 @@ describe('ai content notice flag', () => {
 
     apiModule.__setAxiosAdapterForTests(
       makeResponse({
-        auth_configured: false,
+        auth_configured: false, api_key_configured: false,
         access_token: 'guest-token',
         ai_content_notice_enabled: true
       })
@@ -358,7 +358,7 @@ describe('ai content notice flag', () => {
     useAiContentNoticeStore.setState({ enabled: true })
 
     apiModule.__setAxiosAdapterForTests(
-      makeResponse({ auth_configured: false, access_token: 'guest-token' })
+      makeResponse({ auth_configured: false, api_key_configured: false, access_token: 'guest-token' })
     )
 
     await apiModule.getAuthStatus()

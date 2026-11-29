@@ -503,11 +503,13 @@
       "enableRerankTooltip": "Bật xếp hạng lại cho các đoạn văn bản đã truy xuất. Nếu True nhưng không có mô hình rerank nào được cấu hình, một cảnh báo sẽ được đưa ra. Mặc định là True."
     }
   },
-  "apiKeyAlert": {
-    "title": "Cần Có Khóa API",
-    "description": "Vui lòng nhập khóa API để truy cập dịch vụ",
-    "placeholder": "Nhập khóa API của bạn",
-    "save": "Lưu"
+  "webuiAuth": {
+    "checking": "Đang kiểm tra quyền truy cập WebUI…",
+    "title": "Cần cấu hình tài khoản người dùng",
+    "guidance": "Máy chủ này dùng API key mà không có tài khoản người dùng. Để dùng WebUI được bảo vệ, hãy cấu hình AUTH_ACCOUNTS và một TOKEN_SECRET mạnh, không phải giá trị mặc định, khởi động lại máy chủ rồi đăng nhập. Hãy giữ API key cho truy cập bằng chương trình; đừng xóa nó để bật truy cập khách.",
+    "unavailableTitle": "Không xác định được cách truy cập WebUI",
+    "unavailable": "Máy chủ không cho biết cách cấu hình truy cập WebUI: có thể hiện không kết nối được, hoặc backend cũ hơn WebUI này. Hãy kiểm tra kết nối và phiên bản frontend/backend có khớp nhau không, rồi kiểm tra lại. Truy cập khách không bao giờ được bật khi thiếu thông tin này.",
+    "retry": "Kiểm tra lại"
   },
   "pagination": {
     "showing": "Hiển thị {{start}} đến {{end}} của {{total}} mục",

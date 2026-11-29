@@ -93,6 +93,43 @@ logconfig_dict = {
 }
 
 
+configuration_args = None
+_configuration_leases = []
+
+
+def _claim_configuration_directories():
+    """Claim before fork so all workers share one server's lifetime lease."""
+    if configuration_args is None:
+        return
+    from pathlib import Path
+    from ontorag.configuration import FileLease, select_backend
+
+    root = Path(configuration_args.working_dir)
+    backend = select_backend(
+        os.getenv("ONTORAG_CONFIG_STORAGE"), configuration_args.kv_storage
+    )
+    leases = [
+        FileLease(root / ".ontorag_configuration.lock", shared=True, inherit=True)
+    ]
+    if backend == "JsonKVStorage":
+        leases.append(
+            FileLease(
+                root
+                / configuration_args.workspace
+                / ".ontorag_configuration_workspace.lock",
+                inherit=True,
+            )
+        )
+    try:
+        for lease in leases:
+            lease.acquire()
+    except BaseException:
+        for lease in reversed(leases):
+            lease.close()
+        raise
+    _configuration_leases.extend(leases)
+
+
 def on_starting(server):
     """
     Executed when Gunicorn starts, before forking the first worker processes
@@ -102,6 +139,8 @@ def on_starting(server):
     print(f"GUNICORN MASTER PROCESS: on_starting jobs for {workers} worker(s)")
     print(f"Process ID: {os.getpid()}")
     print("=" * 80)
+
+    _claim_configuration_directories()
 
     # Memory usage monitoring
     try:
@@ -132,7 +171,12 @@ def on_exit(server):
     print(f"Process ID: {os.getpid()}")
 
     print("Finalizing shared storage...")
-    finalize_share_data()
+    try:
+        finalize_share_data()
+    finally:
+        for lease in reversed(_configuration_leases):
+            lease.close()
+        _configuration_leases.clear()
 
     print("Gunicorn shutdown complete")
     print("=" * 80)

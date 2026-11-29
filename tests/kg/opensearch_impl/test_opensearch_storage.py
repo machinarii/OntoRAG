@@ -3956,7 +3956,7 @@ class TestVectorStorage:
             await s.initialize()
             results = await s.query("test", top_k=5)
             assert len(results) == 1
-            assert results[0]["distance"] == 0.85
+            assert results[0]["distance"] == pytest.approx(0.7)
 
     @pytest.mark.asyncio
     async def test_query_filters_below_threshold(
@@ -5198,17 +5198,24 @@ class TestVectorStorageBatching:
 # ---------------------------------------------------------------------------
 
 
-class TestScoreThreshold:
-    """Verify that raw OpenSearch scores are compared directly against threshold."""
-
-    def test_above_threshold(self):
-        assert 0.85 >= 0.2
-
-    def test_below_threshold(self):
-        assert 0.15 < 0.2
-
-    def test_exact_threshold(self):
-        assert 0.2 >= 0.2
+@pytest.mark.asyncio
+@pytest.mark.parametrize("score, accepted", [(0.55, False), (0.75, True), (0.9, True)])
+async def test_cosine_threshold_uses_unscaled_score(
+    global_config, embed_func, mock_client, score, accepted
+):
+    global_config["vector_db_storage_cls_kwargs"]["cosine_better_than_threshold"] = 0.5
+    mock_client.search.return_value = {
+        "hits": {
+            "hits": [{"_id": "v", "_score": score, "_source": {"content": "text"}}]
+        }
+    }
+    with patch.object(ClientManager, "get_client", return_value=mock_client):
+        storage = TestVectorStorage()._make(global_config, embed_func)
+        await storage.initialize()
+        result = await storage.query("q", 1, query_embedding=[0.0] * 128)
+        assert bool(result) is accepted
+        if accepted:
+            assert result[0]["distance"] == pytest.approx(2 * score - 1)
 
 
 # ---------------------------------------------------------------------------
@@ -5984,3 +5991,78 @@ class TestGraphEndpointPlaceholderSafety:
             ):
                 with pytest.raises(RuntimeError, match="endpoint placeholder"):
                     await s.upsert_edges_batch([("A", "B", {"weight": "1.0"})])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [404, 429, 403, 500])
+@pytest.mark.parametrize("operation", ["doc_status", "nodes", "edges"])
+async def test_delete_item_failures_are_not_success(
+    global_config, embed_func, mock_client, status, operation
+):
+    item = {"delete": {"_id": "a", "status": status, "error": "rejected"}}
+    with (
+        patch.object(ClientManager, "get_client", return_value=mock_client),
+        patch(
+            "ontorag.kg.opensearch_impl._run_chunked_async_bulk",
+            AsyncMock(return_value=(1, [item])),
+        ),
+    ):
+        if operation == "doc_status":
+            storage = TestDocStatusStorage()._make(global_config, embed_func)
+        else:
+            storage = TestGraphStorage()._make(global_config, embed_func)
+        await storage.initialize()
+        mock_client.bulk = AsyncMock(return_value={"items": [item], "errors": True})
+
+        async def delete():
+            if operation == "doc_status":
+                await storage.delete(["a", "b"])
+            elif operation == "nodes":
+                await storage.remove_nodes(["a", "b"])
+            else:
+                await storage.remove_edges([("a", "b")])
+
+        if status == 404:
+            await delete()
+        else:
+            with pytest.raises(OpenSearchException, match="bulk deletion failed"):
+                await delete()
+        if operation != "doc_status":
+            assert storage._edges_dirty
+        if operation == "nodes":
+            assert storage._nodes_dirty
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["doc_status", "node", "nodes", "edges"])
+async def test_delete_transport_failure_propagates(
+    global_config, embed_func, mock_client, operation
+):
+    failure = OpenSearchException("transport failed after partial write")
+    with (
+        patch.object(ClientManager, "get_client", return_value=mock_client),
+        patch(
+            "ontorag.kg.opensearch_impl._run_chunked_async_bulk",
+            AsyncMock(side_effect=failure),
+        ),
+    ):
+        if operation == "doc_status":
+            storage = TestDocStatusStorage()._make(global_config, embed_func)
+        else:
+            storage = TestGraphStorage()._make(global_config, embed_func)
+        await storage.initialize()
+        mock_client.bulk = AsyncMock(side_effect=failure)
+        mock_client.delete.side_effect = failure
+        with pytest.raises(OpenSearchException, match="transport failed"):
+            if operation == "doc_status":
+                await storage.delete(["a"])
+            elif operation == "node":
+                await storage.delete_node("a")
+            elif operation == "nodes":
+                await storage.remove_nodes(["a"])
+            else:
+                await storage.remove_edges([("a", "b")])
+        if operation != "doc_status":
+            assert storage._edges_dirty
+        if operation in {"node", "nodes"}:
+            assert storage._nodes_dirty

@@ -165,3 +165,71 @@ class TestFullyOpenProfile:
         response = client.get("/auth/verify")
         assert response.status_code == 200
         assert response.json() == {"status": "ok"}
+
+
+@pytest.mark.parametrize("api_key", [None, API_KEY])
+@pytest.mark.parametrize("accounts", [False, True])
+def test_auth_discovery_reports_account_and_key_capabilities(
+    tmp_path, monkeypatch, api_key, accounts
+):
+    client = _client(tmp_path, monkeypatch, *(["--key", api_key] if api_key else []))
+    import ontorag.api.utils_api as utils_api
+
+    monkeypatch.setattr(
+        utils_api.auth_handler,
+        "accounts",
+        {"test-user": "synthetic"} if accounts else {},
+    )
+    response = client.get("/auth-status")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["auth_configured"] is accounts
+    assert body["api_key_configured"] is bool(api_key)
+    assert body.get("api_key") is None
+
+
+@pytest.mark.parametrize("accounts", [False, True])
+def test_ollama_routes_require_credentials_under_default_whitelist(
+    tmp_path, monkeypatch, accounts
+):
+    from types import SimpleNamespace
+
+    # Reuse the full mocked server, but mount the actual Ollama router so its
+    # dependency wiring is exercised without a model or storage service.
+    client = _client(tmp_path, monkeypatch, "--key", API_KEY)
+    import ontorag.api.utils_api as utils_api
+    from ontorag.api.config import parse_args
+    from ontorag.api.routers.ollama_api import OllamaAPI
+
+    monkeypatch.delenv("WHITELIST_PATHS", raising=False)
+    import sys
+
+    monkeypatch.setattr(sys, "argv", ["ontorag-server"])
+    paths = parse_args().whitelist_paths.split(",")
+    monkeypatch.setattr(utils_api, "whitelist_patterns", [(p, False) for p in paths])
+    monkeypatch.setattr(utils_api, "auth_configured", accounts)
+    monkeypatch.setattr(
+        utils_api.auth_handler,
+        "accounts",
+        {"test-user": "synthetic"} if accounts else {},
+    )
+    router = OllamaAPI(
+        SimpleNamespace(ollama_server_infos=None), api_key=API_KEY
+    ).router
+    client.app.include_router(router, prefix="/api")
+
+    assert client.get("/health").status_code == 200
+    assert client.get("/api/version").status_code in (401, 403)
+    assert client.get("/api/version", headers={"X-API-Key": "wrong"}).status_code in (
+        401,
+        403,
+    )
+    assert client.get("/api/version", headers={"X-API-Key": API_KEY}).status_code == 200
+    if accounts:
+        token = utils_api.auth_handler.create_token("test-user", role="user")
+        assert (
+            client.get(
+                "/api/version", headers={"Authorization": f"Bearer {token}"}
+            ).status_code
+            == 200
+        )

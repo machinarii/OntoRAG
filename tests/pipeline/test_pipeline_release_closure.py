@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import re
 from datetime import datetime, timezone
@@ -90,7 +91,8 @@ def _new_rag(tmp_path: Path, **kwargs) -> OntoRAG:
 
     return OntoRAG(
         working_dir=str(tmp_path),
-        workspace=f"test-release-closure-{tmp_path.name}",
+        workspace="test-release-closure-"
+        + hashlib.sha256(str(tmp_path.resolve()).encode()).hexdigest()[:16],
         llm_model_func=_mock_llm,
         embedding_func=EmbeddingFunc(
             embedding_dim=32,

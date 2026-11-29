@@ -85,6 +85,18 @@ class EmptyTruncatedResponseError(RuntimeError):
     """
 
 
+class ReasoningOnlyResponseError(RuntimeError):
+    """A query answer that carried a reasoning trace and no answer text.
+
+    A ``<think>...</think>`` trace with nothing after it is a NON-empty
+    string, so it would otherwise be returned, and cached, as the answer.
+    Raised by ``ontorag.utils.reject_reasoning_only_answer`` for the sources
+    no binding check sees (inline ``<think>`` in ``content``, Zhipu, custom
+    LLM functions); the token-limit variant raises
+    :class:`EmptyTruncatedResponseError` instead.
+    """
+
+
 class StorageNotInitializedError(RuntimeError):
     """Raised when storage operations are attempted before initialization."""
 
@@ -500,3 +512,156 @@ class MultimodalAnalysisError(RuntimeError):
     an unusable analyze result. Callers persist a ``status="failure"``
     sidecar entry alongside the raise so a re-run sees the failure.
     """
+
+
+CLEAR_STORAGE_ALTERNATIVE = "Alternatively clear the workspace offline before changing its embedding configuration."
+
+
+class VectorSpaceMismatchError(RuntimeError):
+    """The persisted vectors were written in a different embedding space.
+
+    Raised by a vector storage while it attaches to an existing container
+    (index / collection / table / file) whose recorded embedding model or
+    dimension does not match the one this process is configured with. It is a
+    *refusal to serve*, not a migration failure: nothing has been read, written
+    or deleted when it is raised.
+
+    Why it is a distinct type and not ``DataMigrationError`` or a bare
+    ``ValueError``: ``ontorag-rebuild-vdb`` is the sanctioned way out of this
+    condition, and it can only tolerate the refusal (drop the container and
+    rebuild it from the graph) if the refusal is distinguishable from a cluster
+    outage, a bad credential or a corrupt file. A tool that caught ``Exception``
+    here would drop data on a false positive. Never raise this for anything a
+    rebuild would not fix.
+
+    Rules for raisers:
+
+    * Absent evidence never refuses. A container that records no model, or no
+      dimension, predates the provenance marker; silence is not a mismatch.
+      The same applies to the *declared* side -- an ``embedding_func`` with no
+      ``model_name`` cannot contradict anything.
+    * Raise before the first storage mutation, and leave the instance able to
+      serve ``drop()``. The tool's recovery is ``drop()`` then ``initialize()``
+      again, so a refusal that leaves the object half-constructed (no client,
+      no lock) turns a recoverable condition into a wedge.
+
+    Args:
+        backend: Storage class name, e.g. ``"OpenSearchVectorDBStorage"``.
+        container: The physical container that refused, e.g. an index name.
+        expected_model / expected_dim: what this process is configured with.
+        stored_model / stored_dim: what the container records. ``None`` means
+            "not recorded" and is never by itself a reason to raise.
+    """
+
+    def __init__(
+        self,
+        *,
+        backend: str,
+        container: str,
+        expected_model: str | None = None,
+        expected_dim: int | None = None,
+        stored_model: str | None = None,
+        stored_dim: int | None = None,
+        detail: str | None = None,
+    ) -> None:
+        changed: list[str] = []
+        if stored_dim is not None and expected_dim is not None:
+            if stored_dim != expected_dim:
+                changed.append(f"dimension {stored_dim} -> {expected_dim}")
+        if stored_model is not None and expected_model is not None:
+            if stored_model != expected_model:
+                changed.append(f"model '{stored_model}' -> '{expected_model}'")
+        change_note = "; ".join(changed) if changed else "the embedding space changed"
+        message = (
+            f"{backend} refuses to serve '{container}': it holds vectors from a "
+            f"different embedding space ({change_note}). Querying it would return "
+            f"nothing, or confidently wrong neighbours. Rebuild the vector "
+            f"storages from the knowledge graph with `ontorag-rebuild-vdb` "
+            f"(run it with this embedding configuration), or point this instance "
+            f"back at the previous embedding configuration. "
+            f"{CLEAR_STORAGE_ALTERNATIVE}"
+        )
+        if detail:
+            message = f"{message} {detail}"
+        super().__init__(message)
+        self.backend = backend
+        self.container = container
+        self.expected_model = expected_model
+        self.expected_dim = expected_dim
+        self.stored_model = stored_model
+        self.stored_dim = stored_dim
+
+
+class VectorStorageEmptyError(RuntimeError):
+    """A vector storage holds nothing while the data it indexes is not empty.
+
+    Raised at startup by the cross-storage gate in
+    ``OntoRAG.initialize_storages()``. It is a *refusal to serve*: every
+    retrieval mode but ``naive`` would silently return nothing, which reads as
+    "no relevant context" rather than as a broken deployment.
+
+    Why it is not ``VectorSpaceMismatchError``: no vectors were written in
+    another embedding space, because there are no vectors at all. The
+    distinction is load-bearing for ``ontorag-rebuild-vdb``, which answers
+    that type by DROPPING the container -- pointless here, and a tool that
+    conflated the two would report a destruction it did not need to perform.
+    The remedy is the same rebuild, but it starts at the rebuild, not at a drop.
+
+    This is a COVERAGE failure, not an identity one, and it has a family of
+    causes: a container dropped or a volume not mounted, a rebuild that stopped
+    halfway, the vector backend switched without migrating the data, a
+    workspace prefix that does not match the one the vectors were written
+    under. Milvus, Qdrant and PostgreSQL reach it by one more route -- they
+    encode the embedding model in the container NAME, so changing the model
+    provisions a NEW, EMPTY, correctly-named container that no marker can fire
+    on. That route is an identity question showing up as a coverage symptom;
+    the recorded per-workspace embedding space answers it directly, and this
+    error keeps the causes it is the only evidence for.
+
+    The condition self-clears. Once a rebuild populates the container the
+    question answers itself, which is why the gate asks it fresh at every
+    startup rather than recording anything.
+
+    Args:
+        vdb_name: the vector storage that came back empty, e.g. ``"entities"``.
+        container: the physical container, when the backend can name it.
+        source: the data this storage indexes, named as an operator would
+            recognise it, e.g. ``"knowledge graph entities"``. It is the other
+            half of the evidence: an empty container is only a defect because
+            something it indexes is NOT empty.
+        workspace: the workspace the vector storage actually opened, after
+            any backend override (``QDRANT_WORKSPACE``, ``MILVUS_WORKSPACE``,
+            ...). ``None`` when the raiser could not tell; a diagnostic must
+            not substitute the instance's configured workspace for it
+            silently, because under an override the two differ.
+    """
+
+    def __init__(
+        self,
+        *,
+        vdb_name: str,
+        container: str | None = None,
+        source: str = "the data it indexes",
+        workspace: str | None = None,
+    ) -> None:
+        where = f" ('{container}')" if container else ""
+        message = (
+            f"The {vdb_name} vector storage{where} holds no vectors, but "
+            f"{source} is not empty. Serving this "
+            f"would return no context for every query mode that uses vectors. "
+            f"The index does not cover its source: it was never built, it was "
+            f"lost (a dropped container, a volume that is not mounted), a "
+            f"rebuild stopped part way, the vector backend was changed without "
+            f"migrating the data, or -- on Milvus, Qdrant and PostgreSQL, which "
+            f"put the embedding model in the container name -- a model change "
+            f"provisioned a new, empty one. Rebuild the vector storages from "
+            f"the knowledge graph with `ontorag-rebuild-vdb` (run it with this "
+            f"embedding configuration), or point this instance back at the "
+            f"configuration whose vectors are still there. "
+            f"{CLEAR_STORAGE_ALTERNATIVE}"
+        )
+        super().__init__(message)
+        self.vdb_name = vdb_name
+        self.container = container
+        self.source = source
+        self.workspace = workspace

@@ -110,6 +110,27 @@ def make_graph(nodes=None, edges=None):
     graph = MagicMock()
     graph.get_all_nodes = AsyncMock(return_value=nodes or [])
     graph.get_all_edges = AsyncMock(return_value=edges or [])
+
+    async def iter_labels(batch_size):
+        labels = [row.get("entity_id", row.get("id")) for row in (nodes or [])]
+        for start in range(0, len(labels), batch_size):
+            yield labels[start : start + batch_size]
+
+    async def iter_edges(batch_size):
+        values = edges or []
+        for start in range(0, len(values), batch_size):
+            yield values[start : start + batch_size]
+
+    graph.iter_labels = iter_labels
+    graph.iter_edges = iter_edges
+    graph.get_nodes_batch = AsyncMock(
+        side_effect=lambda ids: {
+            label: next(
+                row for row in nodes if row.get("entity_id", row.get("id")) == label
+            )
+            for label in ids
+        }
+    )
     return graph
 
 
@@ -218,16 +239,14 @@ async def test_rebuild_entities_preserves_quote_bearing_entity_id():
 
 
 @pytest.mark.asyncio
-async def test_rebuild_entities_skips_dirty_nodes():
+async def test_rebuild_entities_refuses_malformed_labels_before_drop():
     graph = make_graph(nodes=[node("Alice"), {"description": "no id"}, node("  ")])
     vdb = MockVDB()
 
-    stats = await rebuild_entities_vdb(graph, vdb, {})
-
-    assert stats["source_total"] == 3
-    assert stats["rebuilt"] == 1
-    assert stats["skipped"] == 2
-    assert list(vdb.records) == [compute_mdhash_id("Alice", prefix="ent-")]
+    with pytest.raises(RuntimeError, match="Malformed graph label"):
+        await rebuild_entities_vdb(graph, vdb, {})
+    vdb.drop.assert_not_awaited()
+    vdb.upsert.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -355,14 +374,14 @@ async def test_rebuild_relationships_preserves_quote_bearing_endpoint_ids():
 
 
 @pytest.mark.asyncio
-async def test_rebuild_relationships_skips_edges_without_endpoints():
+async def test_rebuild_relationships_refuses_missing_endpoints_before_drop():
     graph = make_graph(edges=[edge("Alice", "Bob"), {"description": "no endpoints"}])
     vdb = MockVDB()
 
-    stats = await rebuild_relationships_vdb(graph, vdb, {})
-
-    assert stats["rebuilt"] == 1
-    assert stats["skipped"] == 1
+    with pytest.raises(RuntimeError, match="Malformed graph edge"):
+        await rebuild_relationships_vdb(graph, vdb, {})
+    vdb.drop.assert_not_awaited()
+    vdb.upsert.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -1028,3 +1047,72 @@ def test_main_exits_zero_on_success(monkeypatch):
 
     # No SystemExit on success.
     rebuild_vdb.main()
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        {},
+        {"Alice": None},
+        {"Bob": node("Bob")},
+        {"Alice": node("Wrong")},
+        {"Alice": node("Alice"), "Bob": node("Bob")},
+    ],
+)
+async def test_rebuild_entities_requires_exact_node_batch_before_drop(rows):
+    graph = make_graph(nodes=[node("Alice")])
+    graph.get_nodes_batch = AsyncMock(return_value=rows)
+    vdb = MockVDB()
+    vdb.records["keep-existing"] = {"content": "existing vector"}
+    with pytest.raises(RuntimeError, match="graph node|Graph node"):
+        await rebuild_entities_vdb(graph, vdb, {})
+    vdb.drop.assert_not_awaited()
+    assert vdb.records == {"keep-existing": {"content": "existing vector"}}
+
+
+@pytest.mark.parametrize("target", ["entities", "relationships"])
+async def test_partial_graph_iteration_failure_retains_vector_storage_and_closes_cursor(
+    target,
+):
+    graph = make_graph(nodes=[node("Alice")], edges=[edge("Alice", "Bob")])
+    closed = []
+
+    async def interrupted_scan(_batch_size):
+        try:
+            yield ["Alice"] if target == "entities" else [edge("Alice", "Bob")]
+            raise RuntimeError("synthetic incomplete source export")
+        finally:
+            closed.append(True)
+
+    if target == "entities":
+        graph.iter_labels = interrupted_scan
+        rebuild = rebuild_entities_vdb
+    else:
+        graph.iter_edges = interrupted_scan
+        rebuild = rebuild_relationships_vdb
+    vdb = MockVDB()
+    with pytest.raises(RuntimeError, match="incomplete source export"):
+        await rebuild(graph, vdb, {})
+    vdb.drop.assert_not_awaited()
+    assert closed == [True]
+
+
+async def test_node_batch_failure_closes_still_open_label_cursor():
+    graph = make_graph(nodes=[node("Alice")])
+    closed = []
+
+    async def labels(_batch_size):
+        try:
+            yield ["Alice"]
+        finally:
+            closed.append(True)
+
+    graph.iter_labels = labels
+    graph.get_nodes_batch = AsyncMock(
+        side_effect=RuntimeError("synthetic read failure")
+    )
+    vdb = MockVDB()
+    with pytest.raises(RuntimeError, match="read failure"):
+        await rebuild_entities_vdb(graph, vdb, {})
+    assert closed == [True]
+    vdb.drop.assert_not_awaited()

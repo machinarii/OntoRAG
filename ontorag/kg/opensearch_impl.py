@@ -16,6 +16,7 @@ import re
 import time
 import asyncio
 from dataclasses import dataclass, field
+from contextlib import aclosing
 from typing import Any, AsyncIterator, ClassVar, Sequence, Union, final
 import numpy as np
 import configparser
@@ -44,6 +45,7 @@ from ..base import (
 from ..exceptions import (
     SourceConflictRepairCASError,
     StorageControlPlaneError,
+    StorageNotInitializedError,
     StorageRecordNotFoundError,
 )
 from ..utils import (
@@ -205,6 +207,24 @@ def _extract_bulk_failed_ids(
                     )
                 )
     return retryable, non_retryable
+
+
+def _raise_bulk_delete_failures(failed: list[Any], *, context: str) -> None:
+    """Reject incomplete deletes while treating already-absent rows as success."""
+    errors = [
+        payload
+        for entry in failed
+        for op, payload in entry.items()
+        if not 200 <= payload["status"] < 300
+        and not (op == "delete" and payload["status"] == 404)
+    ]
+    if errors:
+        sample = ", ".join(
+            f"{item['_id']}/status={item['status']}/"
+            f"{_summarize_bulk_error(item.get('error'))}"
+            for item in errors[:5]
+        )
+        raise OpenSearchException(f"{context}: bulk deletion failed: {sample}")
 
 
 # Flush-time bulk batching limits. opensearch-py's helpers.async_bulk already
@@ -480,6 +500,53 @@ async def _detect_shard_doc_support(client: AsyncOpenSearch) -> bool:
             f"Failed to detect OpenSearch version, assuming _shard_doc not supported: {e}"
         )
         return False
+
+
+async def _iter_strict_pit(client, index, batch_size, sort):
+    """Bounded maintenance scan; missing or partial storage is never empty."""
+    page_size = min(max(1, int(batch_size)), 10000)
+    refreshed = await client.indices.refresh(index=index)
+    if isinstance(refreshed, dict) and refreshed.get("_shards", {}).get("failed", 0):
+        raise StorageControlPlaneError("OpenSearch scan refresh failed on a shard")
+    pit = await client.create_pit(index=index, params={"keep_alive": "1m"})
+    pit_id = pit["pit_id"]
+    try:
+        after = None
+        while True:
+            body = {
+                "query": {"match_all": {}},
+                "size": page_size,
+                "pit": {"id": pit_id, "keep_alive": "1m"},
+                "sort": sort,
+            }
+            if after is not None:
+                body["search_after"] = after
+            response = await client.search(
+                body=body, params={"allow_partial_search_results": "false"}
+            )
+            if (
+                response.get("timed_out") is not False
+                or response.get("_shards", {}).get("failed") != 0
+            ):
+                raise StorageControlPlaneError(
+                    "OpenSearch returned an incomplete scan page"
+                )
+            hits = response.get("hits", {}).get("hits")
+            if not isinstance(hits, list) or len(hits) > page_size:
+                raise StorageControlPlaneError(
+                    "OpenSearch returned a malformed scan page"
+                )
+            if not hits:
+                return
+            next_after = hits[-1].get("sort")
+            if not next_after or next_after == after:
+                raise StorageControlPlaneError("OpenSearch scan cursor did not advance")
+            yield hits
+            after = next_after
+            if len(hits) < page_size:
+                return
+    finally:
+        await client.delete_pit(body={"pit_id": [pit_id]})
 
 
 class ClientManager:
@@ -1378,6 +1445,44 @@ class OpenSearchKVStorage(BaseKVStorage):
                 self._mark_index_missing()
                 logger.error(f"[{self.workspace}] Unexpected error dropping index: {e}")
                 return {"status": "error", "message": str(e)}
+
+    async def iter_rows(self, *, page_size: int = 200) -> AsyncIterator[dict[str, Any]]:
+        """Stream a strict PIT snapshot with buffered writes overlaid."""
+        if self._flush_lock is None:
+            raise StorageNotInitializedError("OpenSearchKVStorage")
+        async with self._flush_lock:
+            pending = dict(self._pending_upserts)
+            deleted = set(self._pending_kv_deletes)
+            if not self._index_ready:
+                raise StorageControlPlaneError("OpenSearch KV index is unavailable")
+        seen_pending = set()
+        async with aclosing(
+            _iter_strict_pit(
+                self.client,
+                self._index_name,
+                page_size,
+                _pit_sort_with_field("__mirrored_id"),
+            )
+        ) as pages:
+            async for hits in pages:
+                for hit in hits:
+                    doc_id = hit.get("_id")
+                    if not isinstance(doc_id, str) or not isinstance(
+                        hit.get("_source"), dict
+                    ):
+                        raise StorageControlPlaneError(
+                            "Malformed OpenSearch KV scan row"
+                        )
+                    if doc_id in deleted:
+                        continue
+                    if doc_id in pending:
+                        seen_pending.add(doc_id)
+                        yield self._materialize_pending_kv_doc(doc_id, pending[doc_id])
+                    else:
+                        yield self._materialize_pending_kv_doc(doc_id, hit["_source"])
+        for doc_id, source in pending.items():
+            if doc_id not in seen_pending and doc_id not in deleted:
+                yield self._materialize_pending_kv_doc(doc_id, source)
 
 
 @final
@@ -3090,7 +3195,7 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                 {"_op_type": "delete", "_index": self._index_name, "_id": doc_id}
                 for doc_id in ids
             ]
-            await _run_chunked_async_bulk(
+            _, failed = await _run_chunked_async_bulk(
                 self.client,
                 actions,
                 max_payload_bytes=self._max_upsert_payload_bytes,
@@ -3100,11 +3205,15 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                 raise_on_error=False,
                 refresh="wait_for",
             )
+            _raise_bulk_delete_failures(
+                failed, context=f"[{self.workspace}] doc-status delete"
+            )
         except OpenSearchException as e:
             if _is_missing_index_error(e):
                 self._mark_index_missing()
                 return
             logger.error(f"[{self.workspace}] Error deleting doc statuses: {e}")
+            raise
 
     async def drop(self) -> dict[str, str]:
         """Delete the entire doc status index."""
@@ -4365,18 +4474,24 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                     }
                 }
             }
-            await self.client.delete_by_query(
-                index=self._edges_index,
-                body=body,
-                params={"conflicts": "proceed"},
-            )
-            # Delete the node
             try:
-                await self.client.delete(index=self._nodes_index, id=node_id)
-            except NotFoundError:
-                pass
-            self._nodes_dirty = True
-            self._edges_dirty = True
+                await self.client.delete_by_query(
+                    index=self._edges_index,
+                    body=body,
+                    params={"conflicts": "proceed"},
+                )
+                # Delete the node
+                try:
+                    await self.client.delete(index=self._nodes_index, id=node_id)
+                except NotFoundError:
+                    pass
+            finally:
+                # Marked once the write attempts are over, whatever their
+                # outcome: a failure can follow writes that already landed,
+                # and a mark set before them could be cleared by a concurrent
+                # read's refresh while they are still in flight.
+                self._nodes_dirty = True
+                self._edges_dirty = True
         except OpenSearchException as e:
             logger.error(f"[{self.workspace}] Error deleting node {node_id}: {e}")
             raise
@@ -4386,7 +4501,9 @@ class OpenSearchGraphStorage(BaseGraphStorage):
 
         Marks node and edge search views dirty so refresh happens lazily on the
         next search/count-based graph read. Uses conflicts="proceed" to
-        tolerate already-deleted matches.
+        tolerate already-deleted matches. Raises when any node delete is
+        rejected (a 404 counts as deleted); ``delete_by_query`` needs no item
+        check because the server answers non-2xx when it records a failure.
         """
         if not nodes:
             return
@@ -4405,27 +4522,36 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                     }
                 }
             }
-            await self.client.delete_by_query(
-                index=self._edges_index,
-                body=body,
-                params={"conflicts": "proceed"},
-            )
-            # Delete nodes
             actions = [
                 {"_op_type": "delete", "_index": self._nodes_index, "_id": nid}
                 for nid in nodes
             ]
-            await _run_chunked_async_bulk(
-                self.client,
-                actions,
-                max_payload_bytes=self._max_upsert_payload_bytes,
-                max_records_per_batch=self._max_delete_records_per_batch,
-                log_prefix=f"[{self.workspace}] {self.namespace} nodes:",
-                what="node delete",
-                raise_on_error=False,
+            try:
+                await self.client.delete_by_query(
+                    index=self._edges_index,
+                    body=body,
+                    params={"conflicts": "proceed"},
+                )
+                # Delete nodes
+                _, failed = await _run_chunked_async_bulk(
+                    self.client,
+                    actions,
+                    max_payload_bytes=self._max_upsert_payload_bytes,
+                    max_records_per_batch=self._max_delete_records_per_batch,
+                    log_prefix=f"[{self.workspace}] {self.namespace} nodes:",
+                    what="node delete",
+                    raise_on_error=False,
+                )
+            finally:
+                # Marked once the write attempts are over, whatever their
+                # outcome: a failure can follow writes that already landed,
+                # and a mark set before them could be cleared by a concurrent
+                # read's refresh while they are still in flight.
+                self._nodes_dirty = True
+                self._edges_dirty = True
+            _raise_bulk_delete_failures(
+                failed, context=f"[{self.workspace}] node delete"
             )
-            self._nodes_dirty = True
-            self._edges_dirty = True
         except OpenSearchException as e:
             logger.error(f"[{self.workspace}] Error removing nodes: {e}")
             raise
@@ -4436,7 +4562,8 @@ class OpenSearchGraphStorage(BaseGraphStorage):
         Startup migration is fail-fast, so every edge is keyed by its canonical
         (sorted-pair) ``_id``. Delete that single id per edge — dedup via a set so
         reciprocal inputs ``(A,B)`` and ``(B,A)`` collapse to one delete op. The
-        raw bulk API does not raise on a 404 delete.
+        raw bulk API answers 200 even when items fail, so every item is checked:
+        a 404 counts as deleted, any other failure raises.
 
         Marks edge search views dirty so refresh happens lazily on the next
         search/count-based graph read.
@@ -4468,9 +4595,19 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                     f"[{self.workspace}] {self.namespace} edges: edge delete "
                     f"{len(operations)} ops split into bulk chunks (chunk={chunk})"
                 )
-            for i in range(0, len(operations), chunk):
-                await self.client.bulk(body=operations[i : i + chunk])
-            self._edges_dirty = True
+            try:
+                for i in range(0, len(operations), chunk):
+                    response = await self.client.bulk(body=operations[i : i + chunk])
+                    _raise_bulk_delete_failures(
+                        response["items"],
+                        context=f"[{self.workspace}] edge delete",
+                    )
+            finally:
+                # Marked once the write attempts are over, whatever their
+                # outcome: a failure can follow writes that already landed,
+                # and a mark set before them could be cleared by a concurrent
+                # read's refresh while they are still in flight.
+                self._edges_dirty = True
         except OpenSearchException as e:
             logger.error(f"[{self.workspace}] Error removing edges: {e}")
             raise
@@ -5505,6 +5642,55 @@ class OpenSearchGraphStorage(BaseGraphStorage):
             logger.error(f"[{self.workspace}] Error finalizing graph drop: {e}")
             return {"status": "error", "message": str(e)}
 
+    async def iter_labels(self, batch_size: int):
+        """Yield bounded graph batches, raising on missing or partial storage."""
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        if not self._indices_ready:
+            raise StorageControlPlaneError("OpenSearch graph indices are unavailable")
+        async with aclosing(
+            _iter_strict_pit(
+                self.client,
+                self._nodes_index,
+                batch_size,
+                _pit_sort_with_field("entity_id"),
+            )
+        ) as pages:
+            async for hits in pages:
+                labels = [hit["_id"] for hit in hits]
+                if not all(isinstance(label, str) for label in labels):
+                    raise StorageControlPlaneError("Malformed OpenSearch graph label")
+                yield labels
+
+    async def iter_edges(self, batch_size: int):
+        """Yield bounded graph batches, raising on missing or partial storage."""
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        if not self._indices_ready:
+            raise StorageControlPlaneError("OpenSearch graph indices are unavailable")
+        async with aclosing(
+            _iter_strict_pit(
+                self.client,
+                self._edges_index,
+                batch_size,
+                _pit_sort_with_composite_key("source_node_id", "target_node_id"),
+            )
+        ) as pages:
+            async for hits in pages:
+                batch = []
+                for hit in hits:
+                    edge = dict(hit["_source"])
+                    edge["source"] = edge["source_node_id"]
+                    edge["target"] = edge["target_node_id"]
+                    if not isinstance(edge["source"], str) or not isinstance(
+                        edge["target"], str
+                    ):
+                        raise StorageControlPlaneError(
+                            "Malformed OpenSearch graph edge"
+                        )
+                    batch.append(edge)
+                yield batch
+
 
 @final
 @dataclass
@@ -5966,6 +6152,13 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                     f"(non-retryable). Sample: {sample_text}"
                 )
 
+    async def has_pending_index_ops(self, *, include_deletes: bool = False) -> bool:
+        async with self._flush_lock:
+            return bool(
+                self._pending_vector_docs
+                or (include_deletes and self._pending_vector_deletes)
+            )
+
     async def query(
         self, query: str, top_k: int, query_embedding: list[float] = None
     ) -> list[dict[str, Any]]:
@@ -5993,24 +6186,33 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             response = await self.client.search(
                 index=self._index_name, body=search_body
             )
+            hits = response["hits"]["hits"]
             results = []
-            for hit in response["hits"]["hits"]:
-                # OpenSearch k-NN with lucene engine and cosinesimil space type
-                # returns scores that can be used directly as similarity measure.
-                score = hit["_score"]
+            cosine_similarities = []
+            for hit in hits:
+                # OpenSearch k-NN with the lucene engine and cosinesimil space
+                # type scores each hit as (1 + cosine_similarity) / 2, in
+                # [0, 1] -- not raw cosine similarity (Lucene's
+                # VectorSimilarityFunction.COSINE requires non-negative
+                # scores, so the plugin rescales rather than returning the
+                # native [-1, 1] range). Convert back before comparing to
+                # cosine_better_than_threshold, which every other backend
+                # compares against raw cosine similarity.
+                cosine_similarity = 2 * hit["_score"] - 1
+                cosine_similarities.append(cosine_similarity)
 
-                if score >= self.cosine_better_than_threshold:
+                if cosine_similarity >= self.cosine_better_than_threshold:
                     doc = hit["_source"]
                     doc["id"] = hit["_id"]
-                    doc["distance"] = score
+                    doc["distance"] = cosine_similarity
                     results.append(doc)
             logger.info(
                 f"[{self.workspace}] Vector query on {self._index_name}: "
                 f"top_k={top_k}, threshold={self.cosine_better_than_threshold}, "
-                f"total_hits={len(response['hits']['hits'])}, "
+                f"total_hits={len(hits)}, "
                 f"passed_filter={len(results)}, "
-                f"score_range=[{min((h['_score'] for h in response['hits']['hits']), default=0):.4f}, "
-                f"{max((h['_score'] for h in response['hits']['hits']), default=0):.4f}]"
+                f"cosine_range=[{min(cosine_similarities, default=0):.4f}, "
+                f"{max(cosine_similarities, default=0):.4f}]"
             )
             return results
         except OpenSearchException as e:
@@ -6373,3 +6575,40 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                     f"[{self.workspace}] Unexpected error dropping vector index: {e}"
                 )
                 return {"status": "error", "message": str(e)}
+
+    async def is_empty(self) -> bool:
+        """Whether this container holds no vectors. See ``BaseVectorStorage``.
+
+        **No ``except`` here, on purpose.** Every other read on this class
+        catches its transport errors and answers with a miss, which is why the
+        startup gate could not use them: an outage and an empty container
+        arrive as the same value. This method is the one that must tell them
+        apart, so a failed read propagates and the gate treats it as "no
+        evidence" rather than as emptiness.
+
+        A pending upsert counts as non-empty; ``_pending_vector_deletes`` is
+        not subtracted, because ``True`` is the only answer here that can
+        refuse a deployment.
+
+        An index this instance has never seen ready is reported empty only
+        after a live index-existence check has completed successfully.
+        """
+        async with self._flush_lock:
+            if self._pending_vector_docs:
+                return False
+        # Probe the server directly: cached readiness cannot prove absence.
+        if not await self.client.indices.exists(index=self._index_name):
+            return True
+        # `count` is search-based, so a flush that has not been refreshed yet
+        # would read as empty. `_refresh_for_search` lives on the KV class
+        # only, so the refresh is issued directly here.
+        refreshed = await self.client.indices.refresh(index=self._index_name)
+        if refreshed.get("_shards", {}).get("failed") != 0:
+            raise RuntimeError("Incomplete OpenSearch vector refresh")
+        response = await self.client.count(index=self._index_name)
+        if response.get("_shards", {}).get("failed") != 0:
+            raise RuntimeError("Incomplete OpenSearch vector emptiness check")
+        count = response.get("count")
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+            raise RuntimeError("Malformed OpenSearch vector count")
+        return count == 0

@@ -14,6 +14,8 @@ import asyncio
 import json
 import logging
 import re
+from ontorag.ontology import validate_extraction, OntologyValidationError
+
 import json_repair
 from typing import Any, AsyncIterator, overload, Literal, Callable, Awaitable
 from collections import Counter, defaultdict
@@ -33,6 +35,7 @@ from ontorag.utils import (
     repair_vlm_json_escape_damage_nested,
     strip_markdown_code_fence,
     tolerant_load_json_dict,
+    _first_structural_opener,
     pack_user_ass_to_openai_messages,
     split_string_by_multi_markers,
     acount_tokens,
@@ -44,6 +47,8 @@ from ontorag.utils import (
     save_to_cache,
     CacheData,
     is_truncated_response,
+    is_reasoning_only_answer,
+    reject_reasoning_only_answer,
     TokenLimitTruncationTally,
     use_llm_func_with_cache,
     get_env_value,
@@ -1195,6 +1200,11 @@ async def rebuild_knowledge_from_chunks(
                 pipeline_status["latest_message"] = status_message
                 append_pipeline_history(pipeline_status, status_message)
 
+    if global_config.get("kg_extraction_validator") is not None and missing_chunk_ids:
+        raise OntologyValidationError(
+            "Cannot certify rebuild with missing extraction cache"
+        )
+
     if not cached_results:
         status_message = "No cached extraction results found"
         logger.warning(status_message)
@@ -1272,7 +1282,28 @@ async def rebuild_knowledge_from_chunks(
                             chunk_relationships[chunk_id][rel_key] = list(rel_list)
                         # Otherwise keep existing version
 
+            if global_config.get("kg_extraction_validator") is not None:
+                (
+                    chunk_entities[chunk_id],
+                    chunk_relationships[chunk_id],
+                ) = await validate_extraction(
+                    global_config["kg_extraction_validator"],
+                    chunk_id,
+                    chunk_data_by_id.get(chunk_id) or {},
+                    dict(chunk_entities[chunk_id]),
+                    dict(chunk_relationships[chunk_id]),
+                )
+            _inject_multimodal_records(
+                chunk_id,
+                chunk_data_by_id.get(chunk_id) or {},
+                chunk_entities[chunk_id],
+                chunk_relationships[chunk_id],
+            )
+        except OntologyValidationError:
+            raise
         except Exception as e:
+            if global_config.get("kg_extraction_validator") is not None:
+                raise OntologyValidationError("Cannot certify cached extraction") from e
             report.unusable_cache_chunk_ids.add(chunk_id)
             status_message = (
                 f"Failed to parse cached extraction result for chunk {chunk_id}: {e}"
@@ -1280,6 +1311,23 @@ async def rebuild_knowledge_from_chunks(
             logger.warning(status_message)
             status_logger.log(status_message)
             continue
+
+    if global_config.get("kg_extraction_validator") is not None:
+        # Never replace rejected/missing evidence with the old semantic fields.
+        for name, chunk_ids in entities_to_rebuild.items():
+            if not all(chunk_entities.get(cid, {}).get(name) for cid in chunk_ids):
+                raise OntologyValidationError(
+                    "Rebuild entity has no policy-approved evidence"
+                )
+        for pair, chunk_ids in relationships_to_rebuild.items():
+            if not all(
+                chunk_relationships.get(cid, {}).get(pair)
+                or chunk_relationships.get(cid, {}).get(pair[::-1])
+                for cid in chunk_ids
+            ):
+                raise OntologyValidationError(
+                    "Rebuild relation has no policy-approved evidence"
+                )
 
     # Get max async tasks limit from global_config for semaphore control
     graph_max_async = global_config.get("llm_model_max_async", 4) * 2
@@ -3945,6 +3993,87 @@ async def merge_nodes_and_edges(
         append_pipeline_history(pipeline_status, log_message)
 
 
+def _inject_multimodal_records(chunk_key, chunk_dp, maybe_nodes, maybe_edges):
+    file_path = chunk_dp.get("file_path", "unknown_source")
+    sidecar_block = chunk_dp.get("sidecar")
+    if isinstance(sidecar_block, dict):
+        sidecar_type = sidecar_block.get("type")
+        sidecar_id = sidecar_block.get("id")
+        if (
+            sidecar_type in {"drawing", "table", "equation"}
+            and isinstance(sidecar_id, str)
+            and sidecar_id
+        ):
+            mm_entity_name = sidecar_id
+            now_ts = int(time.time())
+            # Drawings are typed by the VLM's image type (Chart /
+            # Flowchart / ...) when the chunk builder recorded one,
+            # normalized exactly like LLM-extracted entity types so it
+            # sits alongside them; legacy chunks and tables/equations
+            # keep the structural kind.
+            mm_entity_type = sidecar_type
+            if sidecar_type == "drawing":
+                image_type = sidecar_block.get("image_type")
+                if isinstance(image_type, str) and image_type.strip():
+                    normalized = _normalize_and_validate_entity_type(
+                        sanitize_and_normalize_extracted_text(image_type),
+                        f"sidecar image_type for {sidecar_id}",
+                    )
+                    if normalized:
+                        mm_entity_type = normalized
+            mm_nodes_list = maybe_nodes.setdefault(mm_entity_name, [])
+            mm_nodes_list.append(
+                {
+                    "entity_name": mm_entity_name,
+                    "entity_type": mm_entity_type,
+                    # description == the full multimodal chunk content so
+                    # the extracted entity carries the same grounding
+                    # surface the prompt produced; analyze_multimodal's
+                    # description/name field is already inlined there.
+                    "description": chunk_dp.get("content", "") or "",
+                    "source_id": chunk_key,
+                    "file_path": file_path,
+                    "timestamp": now_ts,
+                }
+            )
+            heading_block = chunk_dp.get("heading")
+            heading_label = ""
+            if isinstance(heading_block, dict):
+                heading_label = str(heading_block.get("heading") or "").strip()
+            # Omit the "in section ..." clause entirely when the chunk has no
+            # real heading — a literal "unknown" filler would otherwise leak
+            # into the relation description, embedding, and retrieval as noise.
+            location = (
+                f"in section {heading_label} of document"
+                if heading_label
+                else "of document"
+            )
+            mm_display_name = _parse_mm_display_name(
+                chunk_dp.get("content", "") or "", sidecar_id
+            )
+            for tgt in list(maybe_nodes.keys()):
+                if tgt == mm_entity_name:
+                    continue
+                edge_key = (mm_entity_name, tgt)
+                edge_list = maybe_edges.setdefault(edge_key, [])
+                edge_list.append(
+                    {
+                        "src_id": mm_entity_name,
+                        "tgt_id": tgt,
+                        "weight": 1.0,
+                        "description": (
+                            f"{tgt} is associated with {sidecar_type} "
+                            f"{mm_display_name} {location} "
+                            f'"{file_path}"'
+                        ),
+                        "keywords": "associated with, contained in",
+                        "source_id": chunk_key,
+                        "file_path": file_path,
+                        "timestamp": now_ts,
+                    }
+                )
+
+
 async def extract_entities(
     chunks: dict[str, TextChunkSchema],
     global_config: dict[str, str],
@@ -4334,90 +4463,14 @@ async def extract_entities(
                     maybe_edges[edge_key] = list(glean_edge_list)
                 await _cooperative_yield(i, every=8)
 
-        # Inject multimodal entity + associations for drawing/table/equation
-        # chunks. Placed before update_chunk_cache_list so the per-chunk
-        # cache write still happens after; placed inside the chunk's
-        # concurrency slot (rather than the centralized post-pass that used
-        # to live in utils_pipeline.augment_chunk_results_with_mm_entities)
-        # so each multimodal chunk benefits from the chunk-level concurrency
-        # already enforced by extract_entities.
-        sidecar_block = chunk_dp.get("sidecar")
-        if isinstance(sidecar_block, dict):
-            sidecar_type = sidecar_block.get("type")
-            sidecar_id = sidecar_block.get("id")
-            if (
-                sidecar_type in {"drawing", "table", "equation"}
-                and isinstance(sidecar_id, str)
-                and sidecar_id
-            ):
-                mm_entity_name = sidecar_id
-                now_ts = int(time.time())
-                # Drawings are typed by the VLM's image type (Chart /
-                # Flowchart / ...) when the chunk builder recorded one,
-                # normalized exactly like LLM-extracted entity types so it
-                # sits alongside them; legacy chunks and tables/equations
-                # keep the structural kind.
-                mm_entity_type = sidecar_type
-                if sidecar_type == "drawing":
-                    image_type = sidecar_block.get("image_type")
-                    if isinstance(image_type, str) and image_type.strip():
-                        normalized = _normalize_and_validate_entity_type(
-                            sanitize_and_normalize_extracted_text(image_type),
-                            f"sidecar image_type for {sidecar_id}",
-                        )
-                        if normalized:
-                            mm_entity_type = normalized
-                mm_nodes_list = maybe_nodes.setdefault(mm_entity_name, [])
-                mm_nodes_list.append(
-                    {
-                        "entity_name": mm_entity_name,
-                        "entity_type": mm_entity_type,
-                        # description == the full multimodal chunk content so
-                        # the extracted entity carries the same grounding
-                        # surface the prompt produced; analyze_multimodal's
-                        # description/name field is already inlined there.
-                        "description": chunk_dp.get("content", "") or "",
-                        "source_id": chunk_key,
-                        "file_path": file_path,
-                        "timestamp": now_ts,
-                    }
-                )
-                heading_block = chunk_dp.get("heading")
-                heading_label = ""
-                if isinstance(heading_block, dict):
-                    heading_label = str(heading_block.get("heading") or "").strip()
-                # Omit the "in section ..." clause entirely when the chunk has no
-                # real heading — a literal "unknown" filler would otherwise leak
-                # into the relation description, embedding, and retrieval as noise.
-                location = (
-                    f"in section {heading_label} of document"
-                    if heading_label
-                    else "of document"
-                )
-                mm_display_name = _parse_mm_display_name(
-                    chunk_dp.get("content", "") or "", sidecar_id
-                )
-                for tgt in list(maybe_nodes.keys()):
-                    if tgt == mm_entity_name:
-                        continue
-                    edge_key = (mm_entity_name, tgt)
-                    edge_list = maybe_edges.setdefault(edge_key, [])
-                    edge_list.append(
-                        {
-                            "src_id": mm_entity_name,
-                            "tgt_id": tgt,
-                            "weight": 1.0,
-                            "description": (
-                                f"{tgt} is associated with {sidecar_type} "
-                                f"{mm_display_name} {location} "
-                                f'"{file_path}"'
-                            ),
-                            "keywords": "associated with, contained in",
-                            "source_id": chunk_key,
-                            "file_path": file_path,
-                            "timestamp": now_ts,
-                        }
-                    )
+        maybe_nodes, maybe_edges = await validate_extraction(
+            global_config.get("kg_extraction_validator"),
+            chunk_key,
+            chunk_dp,
+            maybe_nodes,
+            maybe_edges,
+        )
+        _inject_multimodal_records(chunk_key, chunk_dp, maybe_nodes, maybe_edges)
 
         # Batch update chunk's llm_cache_list with all collected cache keys
         if cache_keys_collector and text_chunks_storage:
@@ -4607,6 +4660,25 @@ def _answer_cache_kv(
         )
         return None
     return hashing_kv
+
+
+def _drop_reasoning_only_cache_hit(
+    cached_result: tuple[str, int] | None,
+) -> tuple[str, int] | None:
+    """Treat a cached reasoning-only answer as a cache miss.
+
+    Entries written before ``reject_reasoning_only_answer`` guarded the cache
+    write can hold a ``<think>`` trace with no answer. Serving one would
+    replay it forever; a miss regenerates the answer, and the regenerated
+    one overwrites the entry (or the generation raises, as for a fresh miss).
+    """
+    if cached_result is not None and is_reasoning_only_answer(cached_result[0]):
+        logger.warning(
+            " == LLM cache == Ignoring a cached query answer that carries only "
+            "a reasoning trace; regenerating it"
+        )
+        return None
+    return cached_result
 
 
 async def kg_query(
@@ -4809,8 +4881,10 @@ async def kg_query(
         serialize_llm_cache_identity(llm_cache_identity),
     )
 
-    cached_result = await handle_cache(
-        answer_cache_kv, args_hash, user_query, query_param.mode, cache_type="query"
+    cached_result = _drop_reasoning_only_cache_hit(
+        await handle_cache(
+            answer_cache_kv, args_hash, user_query, query_param.mode, cache_type="query"
+        )
     )
 
     if cached_result is not None:
@@ -4829,6 +4903,7 @@ async def kg_query(
             enable_cot=True,
             stream=query_param.stream,
         )
+        reject_reasoning_only_answer(response)
 
         if (
             answer_cache_kv
@@ -4970,6 +5045,34 @@ def _normalize_keyword_list(raw_values: Any, field_name: str) -> list[str]:
     return normalized
 
 
+def _select_keywords_object(text: str, candidates: list[Any]) -> Any:
+    """Pick the keyword object out of a reply that holds several JSON objects.
+
+    ``json_repair`` returns a list when a reply repeats itself, e.g. a fenced
+    object, a "let me fix my format" line, then a second object. Returns the
+    first object that carries a real keyword, so an echoed format template, an
+    echoed empty-list example or an unrelated leading object does not shadow
+    the answer; failing that the first object, so an all-empty reply is still
+    a valid "no keywords" answer.
+
+    Returns ``candidates`` unchanged, which the caller rejects, when the reply
+    is a top-level array or holds no object at all: an array element is never
+    taken for the whole answer.
+    """
+    opener, _ = _first_structural_opener(text)
+    if opener != "{":
+        return candidates
+
+    objects = [candidate for candidate in candidates if isinstance(candidate, dict)]
+    for candidate in objects:
+        if any(
+            _normalize_keyword_list(candidate.get(field_name), field_name)
+            for field_name in ("high_level_keywords", "low_level_keywords")
+        ):
+            return candidate
+    return objects[0] if objects else candidates
+
+
 def _parse_keywords_payload(result: Any) -> tuple[bool, list[str], list[str]]:
     """Parse keyword extraction responses from heterogeneous provider outputs."""
 
@@ -5000,6 +5103,14 @@ def _parse_keywords_payload(result: Any) -> tuple[bool, list[str], list[str]]:
                     strict_error,
                     cleaned_result[:500],
                 )
+                if isinstance(payload, list):
+                    payload = _select_keywords_object(cleaned_result, payload)
+                elif not isinstance(payload, dict):
+                    # json_repair reads '#' as a comment to the end of the line,
+                    # so a "Result #1: {...}" lead-in repairs to ''. Recover the
+                    # first object instead; keep the scalar (and so the
+                    # rejection below) when there is none.
+                    payload = tolerant_load_json_dict(cleaned_result) or payload
             except Exception as repair_error:
                 logger.error(
                     "JSON parsing error: %s; repair failed: %s; response: %r",
@@ -5031,6 +5142,56 @@ def _parse_keywords_payload(result: Any) -> tuple[bool, list[str], list[str]]:
     return True, hl_keywords, ll_keywords
 
 
+KEYWORD_EXTRACTION_JSON_MODES = ("auto", "json_object", "none")
+
+
+def normalize_keyword_extraction_json_mode(value: Any) -> str:
+    """Return the canonical ``keyword_extraction_json_mode``, or raise ``ValueError``."""
+    mode = str(value).strip().lower()
+    if mode not in KEYWORD_EXTRACTION_JSON_MODES:
+        raise ValueError(
+            "keyword_extraction_json_mode (KEYWORD_EXTRACTION_JSON_MODE) must be "
+            f"'auto', 'json_object' or 'none', got {value!r}"
+        )
+    return mode
+
+
+def _is_unsupported_response_format_error(error: BaseException) -> bool:
+    """Whether the provider rejected the ``response_format=json_object`` constraint itself.
+
+    The fallback exists for OpenAI-compatible servers that accept only
+    ``json_schema``/``text`` (LM Studio answers ``'response_format.type' must be
+    'json_schema' or 'text'``). The message must name the field (``response_format``
+    or ``json_object``) AND carry a rejection marker, so a generic 400, a timeout, or
+    a transport error never qualifies: only this compatibility failure may be retried
+    without the constraint, everything else must propagate.
+    """
+    # A transport, authentication, rate-limit, or server failure must not become
+    # a format retry just because its diagnostic mentions the request field.
+    if isinstance(error, (TimeoutError, ConnectionError)):
+        return False
+    status = getattr(error, "status_code", None)
+    if status is not None and status not in (400, 422):
+        return False
+    # The OpenAI SDK prints the error ``type`` of every 400 as
+    # ``invalid_request_error``; it says nothing about which field was rejected.
+    message = str(error).lower().replace("invalid_request_error", "")
+    if "response_format" not in message and "json_object" not in message:
+        return False
+    rejection_markers = (
+        "unsupported",
+        "not supported",
+        "does not support",
+        "not allowed",
+        "not accept",
+        "invalid",
+        "must be",
+        "only accept",
+        "only support",
+    )
+    return any(marker in message for marker in rejection_markers)
+
+
 async def extract_keywords_only(
     text: str,
     param: QueryParam,
@@ -5042,6 +5203,10 @@ async def extract_keywords_only(
     This method does NOT build the final RAG context or provide a final answer.
     It ONLY extracts keywords (hl_keywords, ll_keywords).
     """
+
+    json_mode = normalize_keyword_extraction_json_mode(
+        global_config.get("keyword_extraction_json_mode", "auto")
+    )
 
     # 1. Build the examples
     examples = "\n".join(PROMPTS["keywords_extraction_examples"])
@@ -5097,7 +5262,31 @@ async def extract_keywords_only(
         global_config["role_llm_funcs"]["keyword"], _priority=DEFAULT_QUERY_PRIORITY
     )
 
-    result = await use_model_func(kw_prompt, response_format={"type": "json_object"})
+    # JSON mode policy (see keyword_extraction_json_mode): `auto` keeps the
+    # API-enforced JSON constraint on the first attempt — supported providers must not
+    # be downgraded to prompt-only parsing, which silently degrades to empty keywords —
+    # and drops it only after the provider rejects the field.
+    llm_kwargs: dict[str, Any] = (
+        {"response_format": {"type": "json_object"}}
+        if json_mode in ("auto", "json_object")
+        else {}
+    )
+
+    try:
+        result = await use_model_func(kw_prompt, **llm_kwargs)
+    except Exception as error:
+        if not (
+            json_mode == "auto"
+            and llm_kwargs
+            and _is_unsupported_response_format_error(error)
+        ):
+            raise
+        logger.warning(
+            "Keyword extraction: provider rejected response_format=json_object (%s); "
+            "retrying once without it",
+            error,
+        )
+        result = await use_model_func(kw_prompt)
 
     # 5. Parse out JSON from the LLM response with tolerant provider normalization
     _, hl_keywords, ll_keywords = _parse_keywords_payload(result)
@@ -6022,6 +6211,30 @@ async def _build_query_context(
             runtime.attribution(search_result["final_relations"], relation=True),
         )
 
+    from ontorag.retrieval.graph_expansion import expand_graph
+
+    evidence_paths, expanded_chunks, expansion_report = await expand_graph(
+        query,
+        search_result["final_entities"],
+        knowledge_graph_inst,
+        text_chunks_db,
+        runtime,
+        query_param,
+    )
+    seen = {
+        row.get("chunk_id") or row.get("id") for row in search_result["vector_chunks"]
+    }
+    for row in expanded_chunks:
+        cid = row["chunk_id"]
+        if cid not in seen:
+            search_result["vector_chunks"].append(row)
+            search_result["chunk_tracking"][cid] = {
+                "source": "G",
+                "frequency": 1,
+                "order": len(seen) + 1,
+            }
+            seen.add(cid)
+
     # Stage 2: Apply token truncation for LLM efficiency
     truncation_result = await _apply_token_truncation(
         search_result,
@@ -6091,6 +6304,50 @@ async def _build_query_context(
         "merged_chunks_count": len(merged_chunks),
         "final_chunks_count": len(raw_data.get("data", {}).get("chunks", [])),
     }
+
+    if query_param.graph_expansion_hops:
+        final_ids = {
+            row.get("chunk_id") for row in raw_data.get("data", {}).get("chunks", [])
+        }
+        retained_paths = []
+        for path in evidence_paths:
+            edges = [
+                {
+                    **edge,
+                    "chunk_ids": [cid for cid in edge["chunk_ids"] if cid in final_ids],
+                }
+                for edge in path["edges"]
+            ]
+            if all(edge["chunk_ids"] for edge in edges):
+                retained_paths.append(
+                    {
+                        **path,
+                        "edges": edges,
+                        "chunk_ids": list(
+                            dict.fromkeys(
+                                cid for edge in edges for cid in edge["chunk_ids"]
+                            )
+                        ),
+                    }
+                )
+        final_content = {
+            row.get("chunk_id"): row.get("content", "")
+            for row in raw_data.get("data", {}).get("chunks", [])
+        }
+        question_terms = set(re.findall(r"\w+", query.casefold()))
+        for path in retained_paths:
+            terms = set(
+                re.findall(
+                    r"\w+",
+                    " ".join(
+                        final_content[cid] for cid in path["chunk_ids"]
+                    ).casefold(),
+                )
+            )
+            path["score"] = len(terms & question_terms) / max(1, len(question_terms))
+        retained_paths.sort(key=lambda p: (-p["score"], len(p["edges"]), p["entities"]))
+        raw_data.setdefault("data", {})["evidence_paths"] = retained_paths
+        raw_data["metadata"]["processing_info"]["graph_expansion"] = expansion_report
 
     logger.debug(
         f"[_build_query_context] Context length: {len(context) if context else 0}"
@@ -6918,8 +7175,10 @@ async def naive_query(
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
     )
-    cached_result = await handle_cache(
-        answer_cache_kv, args_hash, user_query, query_param.mode, cache_type="query"
+    cached_result = _drop_reasoning_only_cache_hit(
+        await handle_cache(
+            answer_cache_kv, args_hash, user_query, query_param.mode, cache_type="query"
+        )
     )
     if cached_result is not None:
         cached_response, _ = cached_result  # Extract content, ignore timestamp
@@ -6935,6 +7194,7 @@ async def naive_query(
             enable_cot=True,
             stream=query_param.stream,
         )
+        reject_reasoning_only_answer(response)
 
         if (
             answer_cache_kv

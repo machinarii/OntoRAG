@@ -406,6 +406,28 @@ def verified_model(model, param, report, reference_ids=None):
 
 
 def validate_options(param):
+    import math
+
+    for name, low, high in (
+        ("graph_expansion_hops", 0, 3),
+        ("graph_expansion_max_candidates", 1, 200),
+        ("graph_expansion_max_calls", 1, 50),
+    ):
+        value = getattr(param, name)
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not low <= value <= high
+        ):
+            raise ValueError(f"{name} must be between {low} and {high}")
+    timeout = param.graph_expansion_timeout
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or not 0 < timeout <= 10
+    ):
+        raise ValueError("graph_expansion_timeout must be in (0, 10]")
     if type(param.visual_top_k) is not int or not 1 <= param.visual_top_k <= 100:
         raise ValueError("visual_top_k must be between 1 and 100")
     if param.visual_references is not None:

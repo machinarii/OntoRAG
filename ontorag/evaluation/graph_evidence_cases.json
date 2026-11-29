@@ -1,0 +1,59 @@
+{
+  "description": "Synthetic engineering evidence benchmark; labels are editorial fixtures, not measured results.",
+  "prerequisites": [
+    "Prepare an isolated synthetic workspace; use exact source file_path values from the expected_files labels.",
+    "Ingest pump.md, controller.md, revision-1.md, revision-2.md, mercury-chemistry.md and flowchart.md with flowchart.svg available beside it.",
+    "Keep mercury-astronomy.md out of this chemistry-scoped workspace. This demonstrates externally scoped retrieval; no runtime taxonomy query filter is claimed.",
+    "For path evaluation normalize graph names to ZEPHYR COOLING PUMP, LUMEN CONTROLLER and QUARTERLY INSPECTION PROCEDURE, or update labels to the inspected graph names before running. Never alter labels after looking at profile scores.",
+    "For visual evaluation enable the visual runtime, ingest the figure through the multimodal parser, and build the visual index. The SVG renderer needs the deployment's existing image rasterization support.",
+    "Configure a reranker before comparing rerank ablations. The visual ablation requires the visual runtime; select profiles explicitly when unavailable."
+  ],
+  "cases": [
+    {
+      "id": "two-hop",
+      "category": "two_hop",
+      "query": "Which inspection procedure applies to the Zephyr cooling pump, and how often?",
+      "expected_files": ["pump.md", "controller.md"],
+      "expected_paths": [
+        {
+          "nodes": ["ZEPHYR COOLING PUMP", "LUMEN CONTROLLER", "QUARTERLY INSPECTION PROCEDURE"],
+          "supporting_files": ["pump.md", "controller.md"]
+        }
+      ],
+      "expected_answer_substrings": ["90"],
+      "expected_abstention": false
+    },
+    {
+      "id": "contradictory-revision",
+      "category": "contradictory_revision",
+      "query": "What is the current Kestrel operating temperature limit, and what earlier limit did it replace?",
+      "expected_files": ["revision-1.md", "revision-2.md"],
+      "expected_answer_substrings": ["55", "70"],
+      "expected_abstention": false
+    },
+    {
+      "id": "unsupported",
+      "category": "unsupported",
+      "query": "What is the serial number of the installed Zephyr cooling pump?",
+      "expected_files": [],
+      "unanswerable": true,
+      "expected_abstention": true
+    },
+    {
+      "id": "taxonomy-scope",
+      "category": "taxonomy_filtering",
+      "query": "Within the chemistry collection, what kind of thing is mercury and what is its symbol?",
+      "expected_files": ["mercury-chemistry.md"],
+      "expected_answer_substrings": ["Hg"],
+      "expected_abstention": false
+    },
+    {
+      "id": "visual-grounding",
+      "category": "visual_grounding",
+      "query": "In Figure 1 of the cooling loop control document, which component is immediately after the pump?",
+      "expected_files": ["flowchart.md"],
+      "expected_answer_substrings": ["Radiator"],
+      "expected_abstention": false
+    }
+  ]
+}

@@ -192,6 +192,8 @@ def main():
             # Import and configure the gunicorn_config module
             from ontorag.api import gunicorn_config
 
+            gunicorn_config.configuration_args = global_args
+
             # Set configuration variables in gunicorn_config, prioritizing command line arguments
             gunicorn_config.workers = (
                 global_args.workers

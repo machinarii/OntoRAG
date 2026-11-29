@@ -11,7 +11,7 @@ authors = [
 description = "OntoRAG: Simple and Fast Retrieval-Augmented Generation"
 readme = "README.md"
 license = {text = "MIT"}
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Programming Language :: Python :: 3",
@@ -30,11 +30,7 @@ dependencies = [
     "networkx",
     "numpy>=1.24.0,<3.0.0",
     "packaging",
-    # pandas 3.0 requires Python >= 3.11 while this project still supports
-    # 3.10, so the ceiling is widened instead of the floor being raised:
-    # resolvers pick 2.x on 3.10 and 3.x from 3.11 up. Only the Excel branch
-    # of aexport_data uses pandas (DataFrame/ExcelWriter/to_excel), all of
-    # which are unchanged in 3.x.
+    # Excel export supports both pandas 2.x and 3.x.
     "pandas>=2.0.0,<4.0.0",
     "pipmaster",
     "pydantic",
@@ -71,11 +67,7 @@ api = [
     "networkx",
     "numpy>=1.24.0,<3.0.0",
     "openai>=2.0.0,<4.0.0",
-    # pandas 3.0 requires Python >= 3.11 while this project still supports
-    # 3.10, so the ceiling is widened instead of the floor being raised:
-    # resolvers pick 2.x on 3.10 and 3.x from 3.11 up. Only the Excel branch
-    # of aexport_data uses pandas (DataFrame/ExcelWriter/to_excel), all of
-    # which are unchanged in 3.x.
+    # Excel export supports both pandas 2.x and 3.x.
     "pandas>=2.0.0,<4.0.0",
     "pipmaster",
     "pydantic",
@@ -97,7 +89,7 @@ api = [
     "aiofiles",
     "ascii_colors",
     # asyncio.timeout() (used directly on 3.11+) is Python 3.11+ only;
-    # requires-python allows 3.10, which needs this backport instead for
+    # Legacy unsupported 3.10 environments need this backport instead for
     # the MinerU/Docling result-download wall-clock deadline. Marker keeps
     # it out of 3.11+ installs entirely, where ontorag/parser/external/
     # _common.py never imports it.
@@ -207,6 +199,7 @@ ontorag-hash-password = "ontorag.tools.hash_password:main"
 ontorag-download-cache = "ontorag.tools.download_cache:main"
 ontorag-clean-llmqc = "ontorag.tools.clean_llm_query_cache:main"
 ontorag-rebuild-vdb = "ontorag.tools.rebuild_vdb:main"
+ontorag-migrate-config = "ontorag.tools.migrate_config:main"
 
 [project.urls]
 Homepage = "https://github.com/machinarii/OntoRAG"
@@ -243,5 +236,5 @@ markers = [
 ]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 extend-exclude = ["external"]
