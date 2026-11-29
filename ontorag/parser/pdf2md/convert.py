@@ -37,8 +37,8 @@ def convert_source(
         raise Pdf2MdConversionError(f"not found: {source}")
     if not reference_available():
         raise Pdf2MdConversionError(
-            "pdf2md checkout is missing; run git submodule update --init external/pdf2md "
-            "or set PDF2MD_REPO_PATH to a machinarii/pdf2md checkout"
+            "pdf2md checkout is missing; set PDF2MD_REPO_PATH to a separate "
+            "checkout of https://github.com/machinarii/pdf2md"
         )
     if figure_dpi <= 0:
         raise Pdf2MdConversionError("PDF2MD_FIGURE_DPI must be positive")

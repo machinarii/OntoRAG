@@ -15,7 +15,9 @@ from ontorag.parser.pdf2md.convert import (  # noqa: E402
 pytestmark = pytest.mark.offline
 
 
-def test_convert_text_pdf_yields_front_matter_and_body(text_pdf: Path, tmp_path: Path):
+def test_convert_text_pdf_yields_front_matter_and_body(
+    text_pdf: Path, tmp_path: Path, external_converter
+):
     result = convert_source(text_pdf, tmp_path / "work")
     assert isinstance(result, ConversionResult)
     assert result.markdown.startswith("---\n")
@@ -25,13 +27,15 @@ def test_convert_text_pdf_yields_front_matter_and_body(text_pdf: Path, tmp_path:
 
 
 def test_convert_image_only_pdf_raises_conversion_error(
-    image_pdf: Path, tmp_path: Path
+    image_pdf: Path, tmp_path: Path, external_converter
 ):
     with pytest.raises(Pdf2MdConversionError, match="image-only"):
         convert_source(image_pdf, tmp_path / "work")
 
 
-def test_convert_never_passes_figure_vlm(text_pdf: Path, tmp_path: Path, monkeypatch):
+def test_convert_never_passes_figure_vlm(
+    text_pdf: Path, tmp_path: Path, monkeypatch, external_converter
+):
     import ontorag.parser.pdf2md.convert as adapter
 
     real_run = adapter.subprocess.run
@@ -71,8 +75,17 @@ def test_worker_failures(text_pdf, tmp_path, monkeypatch, failure):
             command, 1 if failure == "exit" else 0, stdout="", stderr="upstream refused"
         )
 
+    # A fake checkout lets these error-path tests run without an external install.
+    for name in ("pdf2md_all.py", "structured.py"):
+        (tmp_path / name).write_text("")
+    monkeypatch.setenv("PDF2MD_REPO_PATH", str(tmp_path))
     monkeypatch.setattr(adapter.subprocess, "run", fake_run)
-    with pytest.raises(Pdf2MdConversionError):
+    expected = {
+        "timeout": "timed out",
+        "no_output": "produced no Markdown",
+        "exit": "upstream refused",
+    }
+    with pytest.raises(Pdf2MdConversionError, match=expected[failure]):
         convert_source(text_pdf, tmp_path / "work")
 
 

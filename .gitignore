@@ -100,3 +100,6 @@ memory-bank
 
 # native_parser/docx CLI output (audit JSONL + image dir)
 /parse_output/
+
+# pdf2md is externally maintained; do not vendor its former checkout path.
+/external/pdf2md/

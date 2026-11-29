@@ -161,7 +161,9 @@ async def test_unsupported_suffix_rejected(tmp_path: Path):
         await Pdf2MdParser().parse(_ctx(_FakeRag(), src, "doc-6"))
 
 
-async def test_real_conversion_of_synthesised_pdf(text_pdf: Path, archived):
+async def test_real_conversion_of_synthesised_pdf(
+    text_pdf: Path, archived, external_converter
+):
     result = await Pdf2MdParser().parse(_ctx(_FakeRag(), text_pdf, "doc-real"))
     assert result.canonical_source == "book.textpack"
     blocks = Path(result.blocks_path).read_text(encoding="utf-8")

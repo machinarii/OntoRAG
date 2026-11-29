@@ -264,7 +264,7 @@ from [Awesome-Graph-Engineering](https://github.com/DEEP-JLU/Awesome-Graph-Engin
 **License:** Single [MIT](LICENSE) covering both the upstream LightRAG code (© 2025 LightRAG Team) and the OntoRAG fork additions (© 2026 Jinsoo An, contributor). Same MIT terms as upstream.
 
 **Bundled and optional components (OntoRAG-fork additions):**
-- **[pdf2md](https://github.com/machinarii/pdf2md)** — a separately maintained structure-aware PDF / EPUB / DOCX → Markdown converter, pinned as the `external/pdf2md` Git submodule. OntoRAG keeps only its adapter. See [setup and updates](docs/Pdf2MdIntegration.md).
+- **[pdf2md](https://github.com/machinarii/pdf2md)** — a separately maintained structure-aware PDF / EPUB / DOCX → Markdown converter, referenced through `PDF2MD_REPO_PATH` to an external checkout. OntoRAG keeps only its adapter, with no vendored copy or submodule pin. See [setup and updates](docs/Pdf2MdIntegration.md).
 - [PyMuPDF](https://pymupdf.readthedocs.io/) — PDF rendering for pdf2md. **AGPL-3.0** (or a commercial licence from Artifex); installed only through the optional `ontorag[pdf2md]` extra, never by the base install.
 - [OCRmyPDF](https://ocrmypdf.readthedocs.io/) — in-place OCR of scanned PDFs (MPL-2.0), driving [Tesseract](https://github.com/tesseract-ocr/tesseract) (Apache-2.0) by default; optional recognizer plugins (`ocrmypdf-appleocr`, `ocrmypdf-easyocr`, `ocrmypdf-paddleocr`) carry their own licences. Also part of the `[pdf2md]` extra; Tesseract and Ghostscript (AGPL-3.0) are system packages.
 - [LibreOffice](https://www.libreoffice.org/) (MPL-2.0) — optional system dependency pdf2md uses to convert DOC / ODT / RTF to DOCX.

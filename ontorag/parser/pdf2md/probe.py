@@ -20,8 +20,8 @@ if TYPE_CHECKING:  # pragma: no cover - typing only, keeps this module stdlib-ch
 from .reference import reference_available
 
 INSTALL_HINT = (
-    "pip install 'ontorag[pdf2md]' and git submodule update --init external/pdf2md "
-    "(or set PDF2MD_REPO_PATH to a machinarii/pdf2md checkout)"
+    "pip install 'ontorag[pdf2md]' and set PDF2MD_REPO_PATH to a separate "
+    "checkout of https://github.com/machinarii/pdf2md"
 )
 
 

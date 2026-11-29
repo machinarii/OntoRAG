@@ -8,13 +8,15 @@ from pathlib import Path
 REPOSITORY_URL = "https://github.com/machinarii/pdf2md"
 
 
-def repository_path() -> Path:
+def repository_path() -> Path | None:
     configured = os.getenv("PDF2MD_REPO_PATH", "").strip()
     if configured:
         return Path(configured).expanduser().resolve()
-    return Path(__file__).resolve().parents[3] / "external" / "pdf2md"
+    return None
 
 
 def reference_available() -> bool:
     root = repository_path()
-    return all((root / name).is_file() for name in ("pdf2md_all.py", "structured.py"))
+    return root is not None and all(
+        (root / name).is_file() for name in ("pdf2md_all.py", "structured.py")
+    )

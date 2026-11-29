@@ -19,8 +19,12 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
-      with:
-        submodules: recursive
+
+    - name: Check compatibility with current pdf2md
+      run: |
+        git clone --depth 1 --branch main https://github.com/machinarii/pdf2md "$RUNNER_TEMP/pdf2md"
+        echo "PDF2MD_REPO_PATH=$RUNNER_TEMP/pdf2md" >> "$GITHUB_ENV"
+        git -C "$RUNNER_TEMP/pdf2md" rev-parse HEAD
 
     - name: Set up Python ${{ matrix.python-version }}
       uses: actions/setup-python@v7
