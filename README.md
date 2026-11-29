@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./README.assets/banner.png" width="100%" alt="OntōRAG: floating stone slabs linked by fine cyan threads in a dark cathedral-like hall. Knowledge, grounded in ontology.">
+</p>
+
 # OntoRAG
 
 OntōRAG grounds LightRAG's knowledge graph in a formal ontology (YAGO) instead of letting arbitrary entity and relation types emerge ad hoc from the source text. It is a fork of [HKUDS/LightRAG](https://github.com/HKUDS/LightRAG); the upstream README follows below — everything in this fork header is OntoRAG-specific.
