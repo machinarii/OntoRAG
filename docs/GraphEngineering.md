@@ -14,6 +14,8 @@ Missing metering or human labels produce unknown metrics, not invented scores.
 
 ## Ontology validation
 
+For missing types, connections or hierarchies, the [agent-managed ontology registry](CustomOntology.md) provides reviewed custom definitions and pinned snapshot adapters. It keeps model proposals separate from active extraction rules.
+
 Pass an `OntologyPolicy` as `OntoRAG(kg_extraction_validator=policy, ...)`:
 
 ```python

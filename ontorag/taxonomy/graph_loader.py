@@ -27,13 +27,19 @@ SUBCLASS_OF_EDGE_TYPE = "subClassOf"
 async def load_taxonomy_to_graph(
     classes: Iterable[YagoClass],
     graph_storage: BaseGraphStorage,
+    *,
+    source_id: str = "yago-taxonomy",
 ) -> None:
     """Upsert every YagoClass and its subClassOf edges into `graph_storage`.
 
     Idempotent: re-running with the same classes overwrites existing nodes
-    and edges with identical content. Calls `index_done_callback` once at
+    and edges with identical content. Custom snapshots must supply their own
+    source_id so they are not attributed to YAGO. Use a dedicated taxonomy store.
+    Calls `index_done_callback` once at
     the end so file-backed stores persist a single time.
     """
+    if not isinstance(source_id, str) or not source_id.strip():
+        raise ValueError("Taxonomy source_id must be a nonempty string")
     now = int(time.time())
     classes = list(classes)
 
@@ -45,8 +51,8 @@ async def load_taxonomy_to_graph(
                 "entity_type": YAGO_NODE_ENTITY_TYPE,
                 "label": cls.label,
                 "description": cls.comment,
-                "source_id": "yago-taxonomy",
-                "file_path": "yago-taxonomy",
+                "source_id": source_id,
+                "file_path": source_id,
                 "created_at": now,
             },
         )
@@ -62,8 +68,8 @@ async def load_taxonomy_to_graph(
                     "description": f"{cls.label} is a subclass of",
                     "keywords": "subClassOf,taxonomy",
                     "weight": 1.0,
-                    "source_id": "yago-taxonomy",
-                    "file_path": "yago-taxonomy",
+                    "source_id": source_id,
+                    "file_path": source_id,
                     "created_at": now,
                 },
             )
