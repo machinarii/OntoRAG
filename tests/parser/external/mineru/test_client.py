@@ -1155,3 +1155,22 @@ async def test_client_local_result_bundle_byte_budget_is_enforced(
     with pytest.raises(RuntimeError, match="uncompressed size"):
         await MinerURawClient().download_into(raw, src)
     assert not (raw / "content_list.json").exists()
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-1", "bad", ""])
+def test_invalid_polling_settings_use_defaults(monkeypatch, value):
+    monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "https://example.invalid")
+    monkeypatch.setenv("MINERU_POLL_INTERVAL_SECONDS", value)
+    monkeypatch.setenv("MINERU_MAX_POLLS", value)
+    client = MinerURawClient()
+    assert client.poll_interval == 2.0
+    assert client.max_polls == 600
+
+
+def test_zero_poll_interval_is_valid_but_zero_max_polls_is_not(monkeypatch):
+    monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "https://example.invalid")
+    monkeypatch.setenv("MINERU_POLL_INTERVAL_SECONDS", "0")
+    monkeypatch.setenv("MINERU_MAX_POLLS", "0")
+    client = MinerURawClient()
+    assert client.poll_interval == 0
+    assert client.max_polls == 600

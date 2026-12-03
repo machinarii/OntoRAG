@@ -757,3 +757,97 @@ class TestEndToEndChunking:
                 result[i]["relevance_score"] >= result[i + 1]["relevance_score"]
                 for i in range(len(result) - 1)
             )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_format", ["standard", "aliyun"])
+@pytest.mark.parametrize("limit", [0, 1, 2, None])
+async def test_extra_top_n_limits_documents_after_chunk_aggregation(
+    request_format, limit
+):
+    response = Mock(status=200)
+    response.json = AsyncMock(
+        return_value={
+            "results": [
+                {"index": 0, "relevance_score": 0.9},
+                {"index": 1, "relevance_score": 0.8},
+                {"index": 2, "relevance_score": 0.7},
+            ]
+        }
+    )
+    response.__aenter__ = AsyncMock(return_value=response)
+    response.__aexit__ = AsyncMock(return_value=None)
+    session = Mock()
+    session.post.return_value = response
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=None)
+    extra = {"top_n": limit, "custom": "kept"}
+    with (
+        patch("ontorag.rerank.aiohttp.ClientSession", return_value=session),
+        patch(
+            "ontorag.rerank.achunk_documents_for_rerank",
+            AsyncMock(return_value=(["a", "b", "c"], [0, 0, 1])),
+        ),
+    ):
+        result = await generic_rerank_api(
+            query="test",
+            documents=["ab", "c"],
+            model="test",
+            base_url="https://example.invalid",
+            api_key=None,
+            top_n=1,
+            extra_body=extra,
+            request_format=request_format,
+            enable_chunking=True,
+        )
+    payload = session.post.call_args.kwargs["json"]
+    params = payload if request_format == "standard" else payload["parameters"]
+    assert "top_n" not in params
+    assert params["custom"] == "kept"
+    assert len(result) == (1 if limit is None else limit)
+    assert extra == {"top_n": limit, "custom": "kept"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body,format", [(None, "standard"), ([], "standard"), ({"output": None}, "aliyun")]
+)
+async def test_null_rerank_envelopes_return_no_results(body, format):
+    response = Mock(status=200)
+    response.json = AsyncMock(return_value=body)
+    response.__aenter__ = AsyncMock(return_value=response)
+    response.__aexit__ = AsyncMock(return_value=None)
+    session = Mock()
+    session.post.return_value = response
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=None)
+    with patch("ontorag.rerank.aiohttp.ClientSession", return_value=session):
+        assert (
+            await generic_rerank_api(
+                query="q",
+                documents=["x"],
+                model="test",
+                base_url="https://example.invalid",
+                api_key=None,
+                response_format=format,
+            )
+            == []
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [-1, True, 1.5, "2"])
+@pytest.mark.parametrize("in_extra", [True, False])
+async def test_invalid_extra_top_n_rejected_before_request(value, in_extra):
+    with patch("ontorag.rerank.aiohttp.ClientSession") as session:
+        with pytest.raises(ValueError, match="non-negative integer"):
+            await generic_rerank_api(
+                query="q",
+                documents=["x"],
+                model="test",
+                base_url="https://example.invalid",
+                api_key=None,
+                enable_chunking=True,
+                **({"extra_body": {"top_n": value}} if in_extra else {"top_n": value}),
+            )
+        session.assert_not_called()

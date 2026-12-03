@@ -7,6 +7,43 @@ Python/chunk-size support, alongside the compatible fixes below. See the
 port, not a claim that every upstream commit or storage format is identical.
 OntoRAG's recovery and multimodal features remain in place.
 
+## December 3 refresh
+
+Latest published release remains v1.5.8. Fetched main at
+[`c83990451d71fd09fe946fbb0241ed28cfa653b2`](https://github.com/HKUDS/LightRAG/tree/c83990451d71fd09fe946fbb0241ed28cfa653b2)
+on 2026-12-03 and compared it with the November 28 snapshot below. The delta
+spans 267 files. This remains a selected, tested fork port, not a wholesale merge
+or a claim of current-main parity. No dependencies or live stores were upgraded.
+
+| Applied port | Result |
+|---|---|
+| Gemini embedding batching and dimension defaults (#4852, main batching fix) | Each text is a separate Content; both raw binding and default wrapper request the declared 1536 dimensions. The wrapper now sends dimensions explicitly. Prevents multi-input aggregation and default vector-size mismatch. |
+| NVIDIA embedding retry/order safeguards | Permanent budget/quota 429s fail immediately; transient failures retain bounded retries, with SDK nested retries disabled. Indexed vectors return in input order; mixed/duplicate/missing indices or wrong row counts fail rather than associating vectors with the wrong text. Index-less custom responses preserve their supplied order. |
+| Chunked rerank extra top_n (#4820 and follow-ups) | Extra-body limits override the document-level limit after aggregation, never the provider's chunk scores. Caller dictionaries remain unchanged. Invalid limits fail before requests. |
+| Null reranker response envelopes | Non-object bodies and null DashScope output degrade to no rerank results instead of crashing response parsing. |
+| Legacy PPTX tables (#4854) | Recursively read grouped shapes and table cells, escape embedded line breaks/tabs, and exclude hidden merge continuations. Existing ZIP decompression budgets remain. |
+| Text bytes-literal prefixes (#4836) | Valid UTF-8 beginning with b' or b" is accepted as literal text. Invalid UTF-8 and empty content still fail. |
+| External parser finite time limits | NaN/infinity/invalid download deadlines keep defaults. MinerU invalid/negative polling intervals and nonpositive poll counts keep defaults; zero poll delay remains supported. |
+
+The affected provider, chunker/reranker, external-parser and legacy-parser suites
+passed **645 tests**, with **1 skipped**, on Python 3.13 and
+`PYTHON_DOTENV_DISABLED=1`. Ruff checks and `git diff --check` passed. Provider
+responses are mocked; no live model service or database migration was exercised.
+
+The current-main review also identified larger unported areas: graph admin-write
+serialization and replay/recovery changes; vector-container provenance and
+embedding usage calibration; broader DOCX/Markdown parsing changes; Unicode
+filename reconciliation; provider moderation/error, Responses and caching work;
+database initialization/index changes; and frontend accessibility/navigation.
+These must be adapted to this fork's recovery and parser contracts independently.
+The earlier remaining-work list below still applies. In particular, this patch
+does not change existing embedding baselines or re-embed stored data.
+
+The priority feature in this pass is the
+[agent-managed custom ontology](CustomOntology.md), based on the
+[NVIDIA Auto Ontology code review](AutoOntologyReview.md). It is independent of
+these compatibility ports and introduces no NVIDIA runtime dependency.
+
 ## Sources and scope
 
 - Latest published release: [LightRAG v1.5.8](https://github.com/HKUDS/LightRAG/releases/tag/v1.5.8),

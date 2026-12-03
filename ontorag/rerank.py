@@ -262,7 +262,8 @@ async def generic_rerank_api(
         api_key: API key for authentication
         top_n: Number of top results to return
         return_documents: Whether to return document text (Jina only)
-        extra_body: Additional body parameters
+        extra_body: Additional body parameters. With chunking, top_n overrides
+            the document limit after aggregation; it never truncates chunk scores.
         response_format: Response format type ("standard" for Jina/Cohere, "aliyun" for Aliyun)
         request_format: Request format type
         enable_chunking: Whether to chunk documents exceeding token limit
@@ -274,6 +275,11 @@ async def generic_rerank_api(
     if not base_url:
         raise ValueError("Base URL is required")
 
+    if top_n is not None and (type(top_n) is not int or top_n < 0):
+        raise ValueError("top_n must be a non-negative integer")
+    if response_format not in ("aliyun", "standard"):
+        raise ValueError(f"Unsupported response format: {response_format}")
+
     headers = {"Content-Type": "application/json"}
     if api_key is not None:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -284,6 +290,15 @@ async def generic_rerank_api(
     original_top_n = top_n  # Save original top_n for post-aggregation limiting
 
     if enable_chunking:
+        if extra_body is not None and "top_n" in extra_body:
+            extra_body = extra_body.copy()
+            extra_top_n = extra_body.pop("top_n")
+            if extra_top_n is not None:
+                if type(extra_top_n) is not int or extra_top_n < 0:
+                    raise ValueError(
+                        "extra_body['top_n'] must be a non-negative integer"
+                    )
+                original_top_n = extra_top_n
         documents, doc_indices = await achunk_documents_for_rerank(
             documents, max_tokens=max_tokens_per_doc
         )
@@ -374,10 +389,17 @@ async def generic_rerank_api(
                 )
 
             response_json = await response.json()
+            if not isinstance(response_json, dict):
+                logger.warning("Rerank response is not a JSON object")
+                return []
 
             if response_format == "aliyun":
                 # Aliyun format: {"output": {"results": [...]}}
-                results = response_json.get("output", {}).get("results", [])
+                output = response_json.get("output", {})
+                if not isinstance(output, dict):
+                    logger.warning("Rerank output is not a JSON object")
+                    return []
+                results = output.get("results", [])
                 if not isinstance(results, list):
                     logger.warning(
                         f"Expected 'output.results' to be list, got {type(results)}: {results}"

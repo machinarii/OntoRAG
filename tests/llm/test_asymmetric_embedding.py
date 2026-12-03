@@ -20,6 +20,8 @@ import base64
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+from types import SimpleNamespace
+
 import pytest
 
 from ontorag.api import config as api_config
@@ -399,3 +401,30 @@ async def test_gemini_explicit_task_type_overrides_context(gemini_client_cache_c
             task_type="CLASSIFICATION",
         )
     assert captured[0]["task_type"] == "CLASSIFICATION"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [True, False])
+@pytest.mark.parametrize("model", ["gemini-embedding-001", "gemini-embedding-2"])
+async def test_gemini_batch_contents_and_declared_dimension(
+    gemini_client_cache_cleared, wrapped, model
+):
+    from ontorag.llm import gemini as gemini_mod
+
+    async def embed_content(*, model, contents, config):
+        assert [c.parts[0].text for c in contents] == ["first", "second"]
+        assert (
+            config.output_dimensionality
+            == gemini_mod.gemini_embed.embedding_dim
+            == 1536
+        )
+        return SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[1.0] * 1536) for _ in contents]
+        )
+
+    fake = MagicMock()
+    fake.aio.models.embed_content = embed_content
+    with patch.object(gemini_mod.genai, "Client", return_value=fake):
+        fn = gemini_mod.gemini_embed if wrapped else gemini_mod.gemini_embed.func
+        result = await fn(texts=["first", "second"], api_key="fake", model=model)
+    assert result.shape == (2, 1536)

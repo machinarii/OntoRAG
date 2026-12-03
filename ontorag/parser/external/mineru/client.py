@@ -30,6 +30,8 @@ from ontorag.parser.external._common import (
     download_deadline_seconds,
     download_max_bytes,
     download_timeout,
+    env_float,
+    env_int,
     raise_for_status_with_detail,
     stream_capped_get,
 )
@@ -164,9 +166,11 @@ class MinerURawClient:
                 ("/tasks", "/file_parse", "/health"),
             )
             self.endpoint = self.local_endpoint
-        self.poll_interval = float(os.getenv("MINERU_POLL_INTERVAL_SECONDS", "2"))
+        poll_interval = env_float("MINERU_POLL_INTERVAL_SECONDS", 2.0)
+        self.poll_interval = poll_interval if poll_interval >= 0 else 2.0
         # 600 * 2s client-side sleep ≈ 20 min worst case; raise for very large PDFs.
-        self.max_polls = int(os.getenv("MINERU_MAX_POLLS", "600"))
+        max_polls = env_int("MINERU_MAX_POLLS", 600)
+        self.max_polls = max_polls if max_polls > 0 else 600
         self.engine_version = os.getenv("MINERU_ENGINE_VERSION", "").strip()
 
         options = MinerUParserOptions.from_env(

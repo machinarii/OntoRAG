@@ -452,3 +452,12 @@ async def test_stream_capped_get_cap_still_interrupts_an_accepted_identity_strea
             )
 
     assert "10000 bytes" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "1e400", "bad", ""])
+def test_nonfinite_download_deadline_keeps_default(monkeypatch, value):
+    from ontorag.parser.external._common import download_deadline_seconds
+    from ontorag.constants import DEFAULT_PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT
+
+    monkeypatch.setenv("PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT", value)
+    assert download_deadline_seconds() == DEFAULT_PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT

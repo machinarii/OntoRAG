@@ -6,7 +6,7 @@
 
 OntōRAG grounds LightRAG's knowledge graph in a formal ontology (YAGO) instead of letting arbitrary entity and relation types emerge ad hoc from the source text. It is a fork of [HKUDS/LightRAG](https://github.com/HKUDS/LightRAG); the upstream README follows below — everything in this fork header is OntoRAG-specific.
 
-**Fork-specific additions** — an ontology-grounded taxonomy layer, images as first-class ontology inputs, a Markdown-canonical document intake with in-place OCR, and a hardened ingestion/scan path. All of it is listed in [Features](#features); the upstream feature set is retained in full (synced to LightRAG v1.5.7).
+**Fork-specific additions** — an ontology-grounded taxonomy layer, images as first-class ontology inputs, a Markdown-canonical document intake with in-place OCR, and a hardened ingestion/scan path. All of it is listed in [Features](#features); the inherited baseline is LightRAG v1.5.7, with selected v1.5.8 migrations and current-main fixes documented in the [upstream review](docs/UpstreamLightRAGReview.md).
 
 **License:** [MIT](LICENSE) — Copyright © 2025 LightRAG Team and © 2026 Jinsoo An (OntoRAG fork additions). Mirrors upstream LightRAG's MIT terms with the fork contributor credited alongside.
 

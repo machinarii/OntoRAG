@@ -87,5 +87,57 @@ async def test_explicit_api_key_is_request_local(monkeypatch):
     client_cls.assert_called_once_with(
         base_url="https://integrate.api.nvidia.com/v1",
         api_key="request-nvidia-key",
+        max_retries=0,
     )
     assert os.environ["OPENAI_API_KEY"] == "shared-openai-key"
+
+
+@pytest.mark.asyncio
+async def test_indexed_vectors_are_returned_in_input_order():
+    response = SimpleNamespace(
+        data=[
+            SimpleNamespace(index=1, embedding=[2.0]),
+            SimpleNamespace(index=0, embedding=[1.0]),
+        ]
+    )
+    fake = _FakeAsyncOpenAI(create=AsyncMock(return_value=response))
+    with patch("ontorag.llm.nvidia_openai.AsyncOpenAI", return_value=fake):
+        result = await nvidia_openai_embed.func.__wrapped__(texts=["a", "b"])
+    assert result.tolist() == [[1.0], [2.0]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indices", [[0, 0], [0, None], [0], [False, 1]])
+async def test_invalid_embedding_indices_fail(indices):
+    response = SimpleNamespace(
+        data=[SimpleNamespace(index=i, embedding=[1.0]) for i in indices]
+    )
+    fake = _FakeAsyncOpenAI(create=AsyncMock(return_value=response))
+    with patch("ontorag.llm.nvidia_openai.AsyncOpenAI", return_value=fake):
+        with pytest.raises(ValueError):
+            await nvidia_openai_embed.func.__wrapped__(texts=["a", "b"])
+    fake.close.assert_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code,attempts", [("insufficient_quota", 1), ("rate_limit_exceeded", 3)]
+)
+async def test_spend_stop_is_not_retried(code, attempts):
+    import httpx
+    from openai import RateLimitError
+    from tenacity import wait_none
+
+    error = RateLimitError(
+        "Synthetic quota error",
+        response=httpx.Response(
+            429, request=httpx.Request("POST", "https://example.invalid")
+        ),
+        body={"error": {"type": code}},
+    )
+    fake = _FakeAsyncOpenAI(create=AsyncMock(side_effect=error))
+    with patch("ontorag.llm.nvidia_openai.AsyncOpenAI", return_value=fake):
+        retrying = nvidia_openai_embed.func.retry_with(wait=wait_none())
+        with pytest.raises(RateLimitError):
+            await retrying(texts=["a"])
+    assert fake.embeddings.create.await_count == attempts

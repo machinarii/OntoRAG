@@ -14,7 +14,7 @@ if not pm.is_installed("openai"):
 from openai import (
     AsyncOpenAI,
     APIConnectionError,
-    RateLimitError,
+    InternalServerError,
     APITimeoutError,
 )
 from tenacity import (
@@ -22,6 +22,12 @@ from tenacity import (
     stop_after_attempt,
     wait_exponential,
     retry_if_exception_type,
+    retry_if_exception,
+)
+
+from ontorag.llm.openai import (
+    _is_retryable_rate_limit_error,
+    _is_transient_status_error,
 )
 
 from ontorag.utils import (
@@ -38,9 +44,12 @@ import numpy as np
 @retry(
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=4, max=60),
-    retry=retry_if_exception_type(
-        (RateLimitError, APIConnectionError, APITimeoutError)
-    ),
+    retry=retry_if_exception(_is_retryable_rate_limit_error)
+    | retry_if_exception_type(
+        (APIConnectionError, APITimeoutError, InternalServerError)
+    )
+    | retry_if_exception(_is_transient_status_error),
+    reraise=True,
 )
 async def nvidia_openai_embed(
     texts: list[str],
@@ -52,7 +61,7 @@ async def nvidia_openai_embed(
     trunc: str = "NONE",  # NONE or START or END
     encode: str = "float",  # float or base64
 ) -> np.ndarray:
-    client_kwargs = {}
+    client_kwargs = {"max_retries": 0}
     if base_url is not None:
         client_kwargs["base_url"] = base_url
     if api_key:
@@ -69,4 +78,14 @@ async def nvidia_openai_embed(
             encoding_format=encode,
             extra_body={"input_type": input_type, "truncate": trunc},
         )
-        return np.array([dp.embedding for dp in response.data])
+        rows = response.data
+        if len(rows) != len(texts):
+            raise ValueError("NVIDIA embedding response count does not match input")
+        indices = [getattr(row, "index", None) for row in rows]
+        if any(index is not None for index in indices):
+            if any(type(index) is not int for index in indices) or sorted(
+                indices
+            ) != list(range(len(texts))):
+                raise ValueError("NVIDIA embedding response has invalid indices")
+            rows = sorted(rows, key=lambda row: row.index)
+        return np.array([dp.embedding for dp in rows])

@@ -150,3 +150,35 @@ def test_extract_text_xlsx_handles_multiple_sheets_and_string_results():
     # String cached result preferred over the concatenation formula text.
     assert "foobar" in text
     assert '=A1&"bar"' not in text
+
+
+@pytest.mark.parametrize(
+    "text", ["b'valid text'", 'b"valid text"', "ordinary UTF-8 🧪"]
+)
+def test_text_with_bytes_literal_prefix_is_valid(text):
+    assert extract_text(text.encode("utf-8"), "txt") == text
+
+
+def test_pptx_tables_and_nested_groups_preserve_visible_content():
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    group = slide.shapes.add_group_shape()
+    group.shapes.add_textbox(0, 0, Inches(1), Inches(1)).text = "Grouped title"
+    frame = slide.shapes.add_table(2, 3, 0, 0, Inches(3), Inches(1))
+    group.shapes._spTree.append(frame._element)
+    table = frame.table
+    table.cell(0, 0).text = "Header"
+    table.cell(0, 0).merge(table.cell(0, 1))
+    table.cell(0, 1).text = "Hidden text"
+    table.cell(0, 2).text = "Value"
+    table.cell(1, 0).text = "Line1\vLine2"
+    table.cell(1, 1).text = "Tail"
+    stream = BytesIO()
+    prs.save(stream)
+    result = extract_text(stream.getvalue(), "pptx")
+    assert "Grouped title\nHeader\t\tValue\n" in result
+    assert "Line1<br>Line2\tTail\t\n" in result
+    assert "Hidden text" not in result

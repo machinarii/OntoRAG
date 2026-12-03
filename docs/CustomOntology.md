@@ -174,3 +174,12 @@ source quotations and review rationale: apply the same access and retention
 policy as document content. The registry is intended for modest domain overlays,
 not millions of classes or a distributed ontology service. No live stores were
 migrated while implementing this feature.
+
+## Verification
+
+On 2026-12-03, the custom ontology suite plus existing extraction and YAGO suites
+passed **409 tests** on Python 3.13 with `PYTHON_DOTENV_DISABLED=1`. Tests cover
+source/read failure, cancellation, concurrent acceptance/rejection, stale revision
+checks, rollback identity reservation, actual extraction invocation and taxonomy
+index export. Ruff lint and formatting checks passed. Sources and model responses
+were synthetic; no live corpus-quality or model-review accuracy claim is made.

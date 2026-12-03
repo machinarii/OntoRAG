@@ -2,7 +2,7 @@
 
 ``extract_text`` dispatches on file suffix: binary office/pdf formats use the
 dedicated ``_extract_*`` helpers; everything else is decoded as UTF-8 text
-with the same validation (empty / binary-looking / non-UTF-8) the API upload
+with the same validation (empty / non-UTF-8) the API upload
 path used to enforce — now raised as :class:`LegacyExtractionError` so a bad
 file fails the parse stage instead of silently yielding an empty document.
 """
@@ -10,6 +10,7 @@ file fails the parse stage instead of silently yielding an empty document.
 from __future__ import annotations
 
 from io import BytesIO
+from typing import Iterator
 
 
 class LegacyExtractionError(ValueError):
@@ -80,18 +81,57 @@ def _extract_docx(file_bytes: bytes) -> str:
     return "\n".join(content_parts)
 
 
+def _escape_table_cell(text: str) -> str:
+    """Escape a DOCX or PPTX table cell so that its row stays one line.
+
+    Doubles backslashes, writes a tab as ``&emsp;&emsp;`` and every line break
+    as ``<br>``, including the ``\\v`` python-pptx reads a soft break as.
+    """
+    return (
+        text.replace("\\", "\\\\")
+        .replace("\t", "&emsp;&emsp;")
+        .replace("\r\n", "<br>")
+        .replace("\r", "<br>")
+        .replace("\n", "<br>")
+        .replace("\v", "<br>")
+    )
+
+
 def _extract_pptx(file_bytes: bytes) -> str:
-    """Extract PPTX content (synchronous)."""
+    """Extract PPTX text and tables, including nested groups, in shape order (synchronous).
+
+    A table yields one line per row that has text, its cells joined by tabs
+    and escaped by :func:`_escape_table_cell`. A merged cell keeps its text in
+    its first cell and every cell it spans is an empty slot, so the cells after
+    it stay under their columns; text a spanned cell still carries (PowerPoint
+    hides it) is left out. Unlike the DOCX extractor, a vertically merged cell
+    is not repeated on the rows it spans: the output would then grow with the
+    row count rather than with the XML, and no budget bounds it here.
+    """
     from pptx import Presentation  # type: ignore
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+    from pptx.shapes.shapetree import GroupShapes, SlideShapes
 
     pptx_file = BytesIO(file_bytes)
     prs = Presentation(pptx_file)
-    content = ""
-    for slide in prs.slides:
-        for shape in slide.shapes:
-            if hasattr(shape, "text"):
-                content += shape.text + "\n"
-    return content
+
+    def iter_text(shapes: SlideShapes | GroupShapes) -> Iterator[str]:
+        for shape in shapes:
+            # Groups have no text of their own; their children can include groups.
+            if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+                yield from iter_text(shape.shapes)
+            elif getattr(shape, "has_table", False):
+                for row in shape.table.rows:
+                    row_text = [
+                        "" if cell.is_spanned else _escape_table_cell(cell.text)
+                        for cell in row.cells
+                    ]
+                    if any(cell for cell in row_text):
+                        yield "\t".join(row_text) + "\n"
+            elif hasattr(shape, "text"):
+                yield shape.text + "\n"
+
+    return "".join(text for slide in prs.slides for text in iter_text(slide.shapes))
 
 
 def _extract_xlsx(file_bytes: bytes) -> str:
@@ -188,10 +228,6 @@ def _decode_text(file_bytes: bytes) -> str:
         ) from e
     if not content or len(content.strip()) == 0:
         raise LegacyExtractionError("File contains no content or only whitespace")
-    if content.startswith("b'") or content.startswith('b"'):
-        raise LegacyExtractionError(
-            "File appears to contain binary data representation instead of text"
-        )
     return content
 
 

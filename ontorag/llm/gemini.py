@@ -683,6 +683,7 @@ async def gemini_model_complete(
 
 @wrap_embedding_func_with_attrs(
     embedding_dim=1536,
+    send_dimensions=True,
     max_token_size=2048,
     model_name="gemini-embedding-001",
     supports_asymmetric=True,
@@ -706,7 +707,7 @@ async def gemini_embed(
     model: str = "gemini-embedding-001",
     base_url: str | None = None,
     api_key: str | None = None,
-    embedding_dim: int | None = None,
+    embedding_dim: int | None = 1536,
     max_token_size: int | None = None,
     task_type: str | None = None,
     timeout: int | None = None,
@@ -790,7 +791,7 @@ async def gemini_embed(
 
     request_kwargs: dict[str, Any] = {
         "model": model,
-        "contents": texts,
+        "contents": [types.Content(parts=[types.Part(text=text)]) for text in texts],
     }
     if config_obj is not None:
         request_kwargs["config"] = config_obj
