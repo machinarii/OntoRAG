@@ -8,10 +8,11 @@ runtime dependency.
 An agent proposes classes and relation schemas. A separate agent reviews the
 meaning and evidence, then explicitly accepts or rejects the proposal. Until
 acceptance, nothing changes in the active ontology. Acceptance publishes an
-immutable snapshot. There is no UI or automatic LLM invocation; your agent host
-calls these SDK operations through its existing tool boundary.
+immutable snapshot. There is no human review UI. The registry itself makes no
+model calls; the optional `OntologyAgentWorkflow` below orchestrates proposing
+and reviewing through the async model callables authorized by your host.
 
-## Agent workflow
+## Explicit registry operations
 
 ```python
 from ontorag.custom_ontology import (
@@ -71,6 +72,99 @@ IDs are enforced, but they are not authentication or proof of independent model
 execution. The host must restrict access to the registry and source stores and
 run the two agent operations separately. Model output must never choose tools,
 filesystem paths or credentials outside that host's authorization.
+
+## Run the proposing and reviewing agents
+
+`ontorag.ontology_agents` adds an awaited, two-stage workflow. The host chooses
+which gaps and chunks to investigate; the models cannot select additional source
+IDs or invoke tools. It accepts the same async callable interface as OntoRAG's
+existing model roles:
+
+```python
+from ontorag.ontology_agents import OntologyAgentWorkflow, OntologyAgentLimits
+
+# registry and the initialized rag must use the same workspace.
+workflow = OntologyAgentWorkflow(
+    registry,
+    rag.text_chunks,
+    propose_llm=rag.role_llm_funcs["extract"],
+    review_llm=rag.role_llm_funcs["query"],
+    limits=OntologyAgentLimits(max_chunks=8, phase_timeout=120),
+)
+
+draft = await workflow.draft(
+    gaps=["Thermal sensor", "measures"],
+    chunk_ids=["actual-authorized-chunk-id"],
+    scope="entity",
+)
+if draft["status"] == "pending":
+    result = await workflow.review(draft["proposal_id"])
+    # accepted -> snapshot_id; rejected -> no publication
+# Alternatively, await workflow.run(...) performs both phases explicitly.
+```
+
+The two callables may use the same model, but receive separate calls and system
+prompts. They must accept `prompt`, `system_prompt` and `stream=False`, and return
+JSON text. They receive the selected source text, so choose model routes allowed
+for that data. This module adds no credentials, runtime roles or model dependency.
+The role wrappers retain OntoRAG's queue controls. Configure provider token limits
+on those callables; character and timeout budgets do not meter model cost.
+
+The proposer receives the active ontology, historically reserved IDs, gaps and
+complete selected chunks. It must return `classes`, `relations`, `evidence` and
+`rationale`. Each citation contains `chunk_id`, an exact `quote` and `supports`
+listing the new definition IDs it supports. Every added definition needs at least
+one citation. Cycles, scope changes, duplicate aliases, reused IDs, unknown
+parents and invalid relation endpoints are rejected by deterministic validation.
+No justified additions may be returned as three empty lists with a rationale;
+that `no_change` outcome creates no proposal and skips the reviewer.
+
+The reviewer receives the current ontology, additions, per-definition citations
+and complete cited chunks. It must return exactly one `accept` or `reject`
+judgment and rationale for every added ID, plus an overall rationale. It does not
+receive the author's rationale. A single rejection rejects the whole batch.
+Unknown fields, malformed JSON, duplicate keys and missing judgments are errors;
+the workflow does not attempt to repair model output or guess a decision.
+
+Acceptance re-reads the cited sources and compares full-content hashes with the
+text the reviewer saw. Changed context blocks publication even when the literal
+quote survives. This checks freshness at the final read, not an atomic transaction
+across the chunk store and SQLite registry. The registry also checks the ontology
+revision inside its publication transaction. Source matching cannot establish
+semantic correctness, and separate prompts do not prove independence or immunity
+to prompt injection. Evaluate reviewer quality on your domain before deployment.
+
+The defaults bound each phase to 16 distinct chunks, 32 gaps, 32 additions, 64
+citations, 32,000 source characters, 80,000 prompt characters including the system
+prompt, 64,000 response characters and a 120-second async timeout. Oversized
+contexts are refused, never silently truncated. Each phase invokes its model
+callable at most once; provider adapters may implement their own retries. These
+are application limits, not hard CPU or memory isolation.
+
+A failed review leaves a durable pending proposal. Resume it without redrafting:
+
+```python
+from ontorag.ontology_agents import OntologyAgentReviewError
+
+try:
+    result = await workflow.run(gaps=["Thermal sensor"], chunk_ids=["actual-chunk-id"])
+except OntologyAgentReviewError as error:
+    pending_id = error.proposal_id
+    # Inspect error.__cause__, resolve the failure, then later:
+    # result = await workflow.review(pending_id)
+```
+
+Cancellation propagates normally; pending proposals remain available through
+`registry.inspect()`. If another publication changed the base revision, review
+refuses the stale candidate: propose again against the current vocabulary.
+
+For document categories, pass `scope="document"` and a classifier's nonempty
+`classify_detailed(...).unmatched_names` with the associated authorized chunks.
+Document proposals cannot add entity classes or relation schemas. Exact gaps
+from `snapshot.term_coverage(...)` can also seed investigation, but a gap is not
+proof that a new definition is warranted. There is no background discovery loop,
+ingestion trigger or live policy swap; the host explicitly schedules this work
+and deploys a reviewed snapshot as described below.
 
 ## Use a reviewed snapshot for extraction
 
@@ -177,9 +271,10 @@ migrated while implementing this feature.
 
 ## Verification
 
-On 2026-12-03, the custom ontology suite plus existing extraction and YAGO suites
-passed **409 tests** on Python 3.13 with `PYTHON_DOTENV_DISABLED=1`. Tests cover
+On 2026-12-03, the registry and agent workflow suites plus existing extraction and YAGO suites
+passed **447 tests** on Python 3.13 with `PYTHON_DOTENV_DISABLED=1`. Tests cover
 source/read failure, cancellation, concurrent acceptance/rejection, stale revision
 checks, rollback identity reservation, actual extraction invocation and taxonomy
-index export. Ruff lint and formatting checks passed. Sources and model responses
+index export. Agent tests also cover per-definition review, strict model output,
+source-context changes, budgets, timeouts and resumable provider failures. Ruff lint and formatting checks passed. Sources and model responses
 were synthetic; no live corpus-quality or model-review accuracy claim is made.

@@ -18,7 +18,7 @@ from typing import Literal
 
 
 class OntologyConflictError(ValueError):
-    """A proposal was built against a different active revision."""
+    """Ontology revision or reviewed source context changed before publication."""
 
 
 def _text(value: str, name: str) -> str:
@@ -359,6 +359,7 @@ class OntologyRegistry:
         evidence,
         rationale: str,
         expected_revision: int,
+        definition_evidence: dict[str, list[OntologyEvidence]] | None = None,
     ) -> str:
         agent_id = _text(agent_id, "agent_id")
         rationale = _text(rationale, "rationale")
@@ -403,6 +404,21 @@ class OntologyRegistry:
                 "evidence": citations,
                 "candidate": self._payload(combined_classes, combined_relations),
             }
+            if definition_evidence is not None:
+                if set(definition_evidence) != set(additions):
+                    raise ValueError("Every added definition must have evidence")
+                support = {
+                    iri: [asdict(c) for c in refs]
+                    for iri, refs in definition_evidence.items()
+                }
+                if any(
+                    not refs or any(c not in citations for c in refs)
+                    for refs in support.values()
+                ):
+                    raise ValueError(
+                        "Definition evidence must use the proposal citations"
+                    )
+                proposal["definition_evidence"] = support
             key = _digest(proposal)
             if key not in state["proposals"]:
                 state["proposals"][key] = {**proposal, "status": "pending"}
@@ -426,12 +442,15 @@ class OntologyRegistry:
         decision: str,
         rationale: str,
         chunk_storage=None,
+        expected_evidence_hashes: dict[str, str] | None = None,
     ) -> str | None:
         """Accept only after the reviewer checks evidence in the SAME workspace.
 
         Storage must expose workspace and async get_by_ids(ids), returning aligned
         chunk rows with content. Read failures/cancellation leave proposals pending.
         Quotes are checked literally; entailment remains the reviewer's job.
+        expected_evidence_hashes optionally pins the full content actually seen
+        by the reviewer; a mismatch refuses acceptance even if quotes survive.
         """
         agent_id = _text(agent_id, "agent_id")
         rationale = _text(rationale, "rationale")
@@ -460,6 +479,11 @@ class OntologyRegistry:
                 if not isinstance(content, str) or citation["quote"] not in content:
                     raise ValueError("Cited evidence is absent or no longer matches")
                 hashes[citation["chunk_id"]] = _digest(content)
+        if decision == "accept" and expected_evidence_hashes is not None:
+            if hashes != expected_evidence_hashes:
+                raise OntologyConflictError(
+                    "Evidence changed after agent review; review again"
+                )
         with self._transaction() as state:
             current = state["proposals"][proposal_id]
             if current["status"] != "pending":

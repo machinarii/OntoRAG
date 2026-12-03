@@ -43,8 +43,11 @@ upstream interfaces:
   attribution. Exact term coverage tells an agent what vocabulary is missing.
 
 The user chose review before adoption, with agents doing the authoring and review.
-There is no human review UI and no automatic self-approval. The host must
-orchestrate and authorize those agents; this library does not start LLM agents.
+There is no human review UI and no automatic self-approval. The optional
+`OntologyAgentWorkflow` now makes separate proposing and reviewing model calls,
+checks evidence for every definition and leaves failed reviews pending for retry.
+The host supplies authorized callables, source chunks and scheduling. Accepted
+snapshots do not hot-swap an existing RAG instance.
 
 ## Follow-on opportunities
 
@@ -53,11 +56,12 @@ orchestrate and authorize those agents; this library does not start LLM agents.
    Distinguish absent vocabulary, missing evidence and contradictory evidence.
    Use existing `data.evidence_paths` and GraphEvidenceEvaluation labels. Do not
    use ontology coverage alone to claim answerability or force abstention.
-2. **Agent proposal generation from failed reconciliation.** Feed classifier
-   `unmatched_names` and repeated extraction rejections to the proposing agent,
-   alongside source chunks and the current snapshot. Keep batching, cost limits,
-   prompt-injection defenses and a separate review invocation in the host.
-   Current SDK accepts these proposals but does not make model calls itself.
+2. **Schedule discovery from failed reconciliation.** The implemented workflow
+   accepts gaps such as classifier `unmatched_names`, alongside source chunks and
+   the current snapshot, with bounded contexts and separate review. A future
+   ingestion integration can accumulate repeated gaps and select batches. Keep
+   authorization, provider cost controls and deployment of reviewed snapshots in
+   the host; evaluate semantic review quality before enabling background runs.
 3. **Evidence verification for individual graph facts.** Extend evaluation first,
    then validate extraction claims against source spans. Reuse the same policy on
    cached rebuilds; preserve full_entities/full_relations recovery anchors. A valid
